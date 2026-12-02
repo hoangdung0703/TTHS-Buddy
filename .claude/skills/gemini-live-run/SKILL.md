@@ -12,6 +12,7 @@ Số dư Gemini là **trả trước và dùng chung** cho Chat, Vở ghi, Phiê
 - **Ước lượng** số lời gọi mỗi phiên và tổng, ghi vào báo cáo trước khi chạy.
 - Thử trước bằng **LLM giả** (fake). Chỉ dùng Gemini thật cho phần cần số đo thật.
 - Chạy thử script với 0 lời gọi (kiểm tham số, đường dẫn đầu ra) trước lần chạy thật. Đã từng có lần chạy hỏng vì zsh tách tham số sai.
+- **Chạy thử (dry-run) phải bảo đảm 0 lời gọi:** dùng LLM giả hoặc một cờ chặn mọi lời gọi, và kiểm bằng bộ đếm (= 0) trước khi chạy thật. **Không dùng trần nhỏ thay cho dry-run**: trần nhỏ vẫn gọi Gemini thật (2026-12-02: một "chạy thử" với trần 7 đã tiêu 5 lời gọi).
 
 ## Trong script
 - **Bộ đếm lời gọi với trần cứng** nằm trong code; chạm trần thì dừng và vẫn lưu kết quả đã có.
