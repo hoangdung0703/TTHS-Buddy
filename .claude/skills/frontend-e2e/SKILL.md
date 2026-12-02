@@ -25,7 +25,8 @@ description: Dùng khi chạy, thêm hoặc sửa test e2e frontend (Playwright 
 - Nếu sau khi mock đúng hợp đồng mà trang vẫn sai: đó có thể là **lỗi thật** của ứng dụng. Mô tả bằng số đo (URL, request, response, state) và báo, đừng che bằng mock.
 
 ## Viết ca kiểm
-- Chờ có điều kiện (`waitForFunction` hoặc vòng poll có timeout, khoảng 5 giây). **Không dùng `waitForTimeout` cố định.** Ca KSV "at bottom: new lines followed" đang dùng 1200 ms cố định và từng chập chờn.
+- Chờ có điều kiện (`waitForFunction` hoặc vòng poll có timeout, khoảng 5 giây). **Không dùng `waitForTimeout` cố định.** Sau một thao tác gửi request, dùng `settled(page)` trong `lib.mjs` (không còn fetch đang chạy, DOM đứng yên 150 ms).
+- Chỉ giữ độ trễ cố định khi kiểm cần thời gian trôi: cửa sổ quan sát cho điều **không** được xảy ra (không request, không chuyển trang), debounce, hoặc đồng hồ đang chạy. Ghi lý do ngay tại chỗ (`// Kept: ...`).
 - Không skip ca, không thêm retry toàn cục, không nới điều kiện kiểm để cho xanh.
 - Tách các điều kiện khác nhau thành ca hoặc lần kiểm riêng để khi hỏng biết điều kiện nào hỏng.
 - Không đặt `emulateMedia("print")` trước các kiểm focus: Chromium có thể làm mất focus khi lớp phủ bị ẩn ở chế độ in.

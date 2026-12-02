@@ -33,6 +33,7 @@ Chọn các phép đo phù hợp với loại lỗi:
 - Thang z-index thống nhất trong `tailwind.config.ts`: `z-dialog` = 60 nằm trên ngăn kéo và sheet (50). Dùng thang này, không đặt số tùy ý.
 - Safari không đặt focus vào nút khi click: lưu `event.currentTarget` làm nơi trả focus, không dùng `document.activeElement`. Phần tử đã bị gỡ thì focus về `body`.
 - `overflow: hidden` trên `body` chưa đủ để khóa cuộn khi ngăn kéo nằm trong trang; đưa ngăn kéo ra portal.
+- Sự kiện scroll do chính app gây ra (ví dụ `scrollTo` sau khi thanh soạn đổi chiều cao) có thể được xử lý **sau** khi nội dung đã cao thêm. Lúc đó khoảng cách tới đáy đọc thành "xa đáy" dù không ai cuộn lên. Xác định người đọc rời đáy theo chiều **`scrollTop` giảm**, không theo khoảng cách tới đáy (`TrialHearing.tsx`, `onScroll`).
 - Hook dùng chung cho lớp phủ (khóa cuộn, bẫy focus, Esc, trả focus) đã có: `useModalLayer` (`frontend/src/hooks/useModalLayer.ts`, đang dùng ở `ArticleModal.tsx` và `TrialHearing.tsx`). Dùng lại thay vì viết mới.
 
 ## 5. Kiểm và báo cáo

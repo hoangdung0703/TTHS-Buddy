@@ -429,6 +429,23 @@ export async function newPage(browser, { viewport = { width: 1440, height: 900 }
       }
     }, { key: STORAGE_KEY, session: fakeSession(signedInAs) });
   }
+  // Page activity for settled(): fetches in flight and the time of the last fetch start/end or DOM
+  // change. Installed first, so installStreamingTurn's fetch wrapper sits on top of it.
+  await context.addInitScript(() => {
+    const activity = { inflight: 0, last: performance.now() };
+    window.__e2eActivity = activity;
+    const touch = () => { activity.last = performance.now(); };
+    const original = window.fetch;
+    window.fetch = (...args) => {
+      activity.inflight++;
+      touch();
+      return original(...args).finally(() => {
+        activity.inflight--;
+        touch();
+      });
+    };
+    new MutationObserver(touch).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  });
   await context.route(`${API_ORIGIN}/**`, handleApi);
   await context.route(`${SUPABASE_ORIGIN}/**`, handleSupabase);
   const page = await context.newPage();
@@ -476,7 +493,18 @@ export async function openHearing(page, state, role = world.role) {
   world.role = role;
   await page.goto(`${BASE}/trial/${FAKE}`);
   await page.getByTestId("trial-composer-dock").waitFor({ timeout: 20000 });
-  await page.waitForTimeout(600);
+  await settled(page);
+}
+
+// Waits until the page is quiet: no fetch in flight, no "trial-status" line, and neither a fetch nor
+// a DOM change for `quietMs`. A click that starts a request changes the DOM at once (busy state), so
+// the quiet period cannot pass before the request starts. Resolves false after `timeout`.
+export function settled(page, { quietMs = 150, timeout = 10000 } = {}) {
+  return page.waitForFunction((quiet) => {
+    const activity = window.__e2eActivity;
+    return activity !== undefined && activity.inflight === 0 && document.querySelector('[data-testid="trial-status"]') === null
+      && performance.now() - activity.last >= quiet;
+  }, quietMs, { timeout, polling: 50 }).then(() => true, () => false);
 }
 
 export const scrollInfo = (page) => page.evaluate(() => {

@@ -244,15 +244,24 @@ export function TrialHearing({ sessionId }: { sessionId: string }) {
     if (container === null) {
       return;
     }
+    // The reader leaves the bottom only by scrolling up (scrollTop decreases: wheel, touch, keys,
+    // scrollbar drag). The distance alone is not enough: a scroll event the app caused itself (for
+    // example scrollToLatest after the dock resized) can be dispatched after new lines already made
+    // the content taller, and then reads as "far from the bottom" although nobody scrolled up.
+    let lastTop = container.scrollTop;
     function onScroll(): void {
       if (container === null) {
         return;
       }
-      const distance = container.scrollHeight - container.scrollTop - container.clientHeight;
-      atBottomRef.current = distance <= NEAR_BOTTOM_PX;
-      if (atBottomRef.current) {
+      const top = container.scrollTop;
+      const distance = container.scrollHeight - top - container.clientHeight;
+      if (distance <= NEAR_BOTTOM_PX) {
+        atBottomRef.current = true;
         setNewBelow(false);
+      } else if (top < lastTop) {
+        atBottomRef.current = false;
       }
+      lastTop = top;
     }
     container.addEventListener("scroll", onScroll, { passive: true });
     return () => container.removeEventListener("scroll", onScroll);

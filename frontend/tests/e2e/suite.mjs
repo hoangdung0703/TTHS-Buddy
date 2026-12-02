@@ -10,7 +10,7 @@ import {
 } from "./fixtures.mjs";
 import {
   BASE, baseState, CHAT_ANSWER, CHAT_CITATIONS, check, chromium, failureCount, fulfillError, fulfillJson, fulfillSse, installStreamingTurn, newPage, noPageOverflow, signIn, signOut,
-  openHearing, resetWorld, scrollInfo, sseEvent, world
+  openHearing, resetWorld, scrollInfo, settled, sseEvent, world
 } from "./lib.mjs";
 import { runLandingChecks } from "./landing.mjs";
 import { ASSESSOR_MARK, CHAIR_MARK, DEBATE_NOTE, ORDER_NOTE, PRONOUNCE_MARK, chairDecisionPut, chairState, chairTurn, newChair } from "./chair.mjs";
@@ -37,13 +37,45 @@ async function waitUntil(predicate, timeout = 5000) {
   }
   return predicate();
 }
+// Fixed waits are kept only where a check needs time to pass: an observation window for something
+// that must NOT happen (no request, no redirect), a debounce, or a running clock. Each one says why.
+// Resolves after `n` animation frames: layout and paint after a change the test made itself.
+const frames = (page, n = 2) => page.evaluate((count) => new Promise((resolve) => {
+  let left = count;
+  const tick = () => (--left <= 0 ? resolve() : requestAnimationFrame(tick));
+  requestAnimationFrame(tick);
+}), n);
+// Resolves once the transcript's scroll container has kept the same scrollTop for 10 frames (a
+// smooth or keyboard scroll has finished), at most 5 s.
+const scrollSettled = (page) => page.evaluate(() => new Promise((resolve) => {
+  const dock = document.querySelector('[data-testid="trial-composer-dock"]');
+  let container = dock?.parentElement ?? null;
+  while (container && !/(auto|scroll)/.test(getComputedStyle(container).overflowY)) container = container.parentElement;
+  if (container === null) return resolve();
+  let last = container.scrollTop;
+  let still = 0;
+  const end = performance.now() + 5000;
+  const tick = () => {
+    if (container.scrollTop === last) still++;
+    else { still = 0; last = container.scrollTop; }
+    if (still >= 10 || performance.now() > end) resolve();
+    else requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}));
+// Resolves when every running CSS transition/animation has finished (hover styles before a shot).
+const animationsDone = (page) => page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+// Reads the clipboard until it holds `text` (the copy handler writes it asynchronously).
+const clipboardIs = (page, text) => waitUntil(async () => (await page.evaluate(() => navigator.clipboard.readText())) === text);
 
 // =============================== Feature flag (HEAD probe) ===============================
 resetWorld();
 world.flag = "off";
 let { context, page } = await open();
 await page.goto(`${BASE}/dashboard`);
-await page.waitForTimeout(2500);
+// The probe has been made and answered, and the page is quiet: the menu would be up by now.
+await waitUntil(() => trialRequests("HEAD") >= 1);
+await settled(page);
 check("flag off: menu hidden", (await page.getByRole("link", { name: "Phiên tòa giả định" }).count()) === 0);
 check("flag off: probe is HEAD /api/trials, no GET", trialRequests("HEAD") >= 1 && trialRequests("GET") === 0);
 for (const path of ["/trial", "/trial/new", `/trial/${FAKE}`, `/trial/${FAKE}/record`]) {
@@ -60,6 +92,8 @@ const headsAfterLoad = trialRequests("HEAD");
 check("flag on: exactly one HEAD probe, no GET list on the dashboard", headsAfterLoad === 1 && trialRequests("GET") === 0);
 await page.getByRole("link", { name: "Vở ghi" }).first().click();
 await page.waitForURL("**/notes");
+// Kept: observation window for a probe that must NOT be made (nothing to wait for), after the page is quiet.
+await settled(page);
 await page.waitForTimeout(800);
 check("flag on: no re-probe on client-side navigation", trialRequests("HEAD") === headsAfterLoad && trialRequests("GET") === 0);
 const storageKeys = await page.evaluate(() => [...Object.keys(localStorage), ...Object.keys(sessionStorage)]);
@@ -88,6 +122,8 @@ world.allowedEmails = [USER_A];
 // without a token, got the allowlist 404 and kept "disabled" for the whole page life.
 await page.goto(`${BASE}/trial`);
 await page.waitForURL("**/login", { timeout: 15000 });
+// Kept: observation window for a probe that must NOT be made without a token.
+await settled(page);
 await page.waitForTimeout(800);
 check("signed out: no HEAD probe without a token", headProbes().length === 0);
 await page.evaluate(() => { window.__e2eSamePage = true; });
@@ -97,7 +133,9 @@ check("listed user: exactly one HEAD probe, made with that user's token", headPr
 await signOut(page);
 check("sign-out: menu gone, no probe while signed out", (await menuLink(page).count()) === 0 && headProbes().length === 1);
 await signIn(page, USER_B);
-await page.waitForTimeout(1500);
+// B's own probe is made and answered, then the page is quiet: a menu would show by now.
+await waitUntil(() => headProbes().some((h) => h.email === USER_B));
+await settled(page);
 check("switch A -> B without reload: B (not listed) has no menu", (await menuLink(page).count()) === 0 && headProbes().filter((h) => h.email === USER_B).length === 1);
 await signOut(page);
 await signIn(page, USER_A);
@@ -105,7 +143,8 @@ check("switch B -> A without reload: the menu comes back", await menuShows(page)
 check("no page reload during sign-in/out/switch, one probe per sign-in", (await page.evaluate(() => window.__e2eSamePage === true)) && headProbes().length === 3);
 await signOut(page);
 await signIn(page, USER_B);
-await page.waitForTimeout(1000);
+await waitUntil(() => headProbes().filter((h) => h.email === USER_B).length === 2);
+await settled(page);
 await page.goto(`${BASE}/trial`);
 check("not-listed user: /trial redirects to the dashboard", await redirectsHome(page));
 await context.close();
@@ -120,7 +159,8 @@ world.head = async (route) => {
 };
 ({ context, page } = await open());
 await page.goto(`${BASE}/dashboard`);
-await page.waitForTimeout(2000);
+await waitUntil(() => headProbes().length === 1);
+await settled(page);
 check("probe network error: menu hidden, no redirect state kept", (await menuLink(page).count()) === 0 && headProbes().length === 1);
 await page.getByRole("link", { name: "Vở ghi" }).first().click();
 await page.waitForURL("**/notes");
@@ -132,6 +172,9 @@ resetWorld();
 world.delay = 3000;
 ({ context, page } = await open());
 await page.goto(`${BASE}/trial`);
+// Kept: the probe answers after 3 s (world.delay); the check must look while it is still pending,
+// long enough that a wrong redirect would already have happened.
+await waitUntil(() => headProbes().length === 1);
 await page.waitForTimeout(1500);
 check("probe pending: /trial is not redirected, menu hidden", new URL(page.url()).pathname === "/trial" && (await menuLink(page).count()) === 0);
 check("probe answers: menu shown, still on /trial", (await menuShows(page)) && new URL(page.url()).pathname === "/trial");
@@ -330,16 +373,130 @@ await page.waitForFunction((seq) => {
 info = await scrollInfo(page);
 check("at bottom: new lines followed", info.distance <= 2 && info.latestVisible && (await page.getByTestId("trial-new-below").count()) === 0);
 await page.evaluate(() => document.querySelector("[data-seq]").scrollIntoView({ block: "start" }));
-await page.waitForTimeout(300);
+await scrollSettled(page);
 const topBefore = (await scrollInfo(page)).top;
+const heldSeq = String(nextSeq + 1);
 await page.getByRole("button", { name: "Tiếp tục" }).click();
-await page.waitForTimeout(1200);
+// The turn's lines are rendered and the "Có lời mới" button is up (what the check asserts).
+await page.waitForFunction((seq) => {
+  const items = document.querySelectorAll("[data-seq]");
+  return items[items.length - 1]?.getAttribute("data-seq") === seq && document.querySelector('[data-testid="trial-new-below"]') !== null;
+}, heldSeq, { timeout: 5000 }).catch(() => {});
 info = await scrollInfo(page);
 check("scrolled up: not pulled down, 'Có lời mới' shown", Math.abs(info.top - topBefore) < 5 && (await page.getByTestId("trial-new-below").isVisible()));
 await page.getByTestId("trial-new-below").click();
-await page.waitForTimeout(400);
+await page.getByTestId("trial-new-below").waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
+await scrollSettled(page);
 info = await scrollInfo(page);
 check("'Có lời mới': back at bottom, button gone", info.distance <= 2 && info.latestVisible && (await page.getByTestId("trial-new-below").count()) === 0);
+
+// Who left the bottom: only a reader scrolling up, never a scroll event the app caused itself.
+// Regression (measured flake): the dock resized at the start of a turn, scrollToLatest scrolled down
+// 8 px, and that scroll event was handled only after the two new lines had made the content 209 px
+// taller; the distance read "far from the bottom" and the lines were not followed. Replayed here
+// deterministically: when the new lines enter the DOM, scroll down 8 px and deliver the scroll event.
+const turnLines = async (page) => {
+  const seq = String(nextSeq + 1);
+  await page.getByRole("button", { name: "Tiếp tục" }).click();
+  // The new lines are in, then either followed (at the bottom) or "Có lời mới" is up.
+  await page.waitForFunction((last) => {
+    const items = document.querySelectorAll("[data-seq]");
+    if (items[items.length - 1]?.getAttribute("data-seq") !== last) return false;
+    const dock = document.querySelector('[data-testid="trial-composer-dock"]');
+    let container = dock.parentElement;
+    while (container && !/(auto|scroll)/.test(getComputedStyle(container).overflowY)) container = container.parentElement;
+    return container.scrollHeight - container.scrollTop - container.clientHeight <= 2 || document.querySelector('[data-testid="trial-new-below"]') !== null;
+  }, seq, { timeout: 5000 }).catch(() => {});
+  return { ...(await scrollInfo(page)), newBelow: await page.getByTestId("trial-new-below").count() };
+};
+const linesFollowed = (r) => r.distance <= 2 && r.latestVisible && r.newBelow === 0;
+const openScrollHearing = (page) => {
+  world.utterances = makeUtterances(40);
+  return openHearing(page, baseState({ current_step: 5, awaiting: "ai", allowed_actions: ["continue"] }));
+};
+await openScrollHearing(page);
+await page.evaluate(() => {
+  const dock = document.querySelector('[data-testid="trial-composer-dock"]');
+  let container = dock.parentElement;
+  while (container && !/(auto|scroll)/.test(getComputedStyle(container).overflowY)) container = container.parentElement;
+  const list = document.querySelector("[data-seq]").parentElement;
+  const observer = new MutationObserver(() => {
+    observer.disconnect();
+    container.scrollTop += 8;
+    container.dispatchEvent(new Event("scroll"));
+    window.__e2eLateScroll = container.scrollHeight - container.scrollTop - container.clientHeight;
+  });
+  observer.observe(list, { childList: true });
+});
+info = await turnLines(page);
+const lateDistance = await page.evaluate(() => window.__e2eLateScroll);
+check(`late app scroll event (distance ${lateDistance}px when handled): new lines still followed`, lateDistance > 80 && linesFollowed(info));
+
+// A reader who really scrolls up (wheel, touch, keys, scrollbar) is not pulled down and sees
+// "Có lời mới"; back at the bottom, the next lines are followed again and the button is gone.
+async function scrollAwayAndBack(page, method, scrollUp) {
+  await openScrollHearing(page);
+  await scrollUp(page);
+  await scrollSettled(page);
+  const before = await scrollInfo(page);
+  const held = await turnLines(page);
+  check(`reader scrolled up (${method}, ${before.distance}px from the bottom): not pulled down, 'Có lời mới' shown`,
+    before.distance > 80 && Math.abs(held.top - before.top) < 5 && held.newBelow === 1);
+  const box = await page.locator("[data-seq]").first().boundingBox();
+  await page.mouse.move(box.x + 20, 300);
+  await page.mouse.wheel(0, 20000);
+  await scrollSettled(page);
+  check(`reader back at the bottom (${method}): 'Có lời mới' gone`, (await page.getByTestId("trial-new-below").count()) === 0);
+  check(`reader back at the bottom (${method}): next lines followed`, linesFollowed(await turnLines(page)));
+}
+const transcriptPoint = async (page) => {
+  const box = await page.locator("[data-seq]").last().boundingBox();
+  return { x: Math.round(box.x + 20), y: Math.round(box.y + box.height / 2) };
+};
+await scrollAwayAndBack(page, "wheel", async (p) => {
+  const point = await transcriptPoint(p);
+  await p.mouse.move(point.x, point.y);
+  await p.mouse.wheel(0, -600);
+});
+await scrollAwayAndBack(page, "keys PageUp/ArrowUp", async (p) => {
+  await p.locator("[data-seq]").last().click();
+  await p.keyboard.press("PageUp");
+  await p.keyboard.press("ArrowUp");
+});
+const touchScrollUp = async (p) => {
+  const point = await transcriptPoint(p);
+  const cdp = await p.context().newCDPSession(p);
+  await cdp.send("Input.synthesizeScrollGesture", { x: point.x, y: Math.max(point.y - 200, 150), yDistance: 500, gestureSourceType: "touch", speed: 2000 });
+  await cdp.detach();
+};
+await scrollAwayAndBack(page, "touch", touchScrollUp);
+await context.close();
+{
+  const phone = await open({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  await scrollAwayAndBack(phone.page, "touch 390px", touchScrollUp);
+  await phone.context.close();
+}
+{
+  // Playwright hides scrollbars by default; this browser keeps them so the thumb can be dragged
+  // (macOS overlay scrollbar: grabbed at the right edge of the scroll container).
+  const barsBrowser = await chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
+  const bars = await newPage(barsBrowser, { consoleBucket: consoleMessages });
+  await scrollAwayAndBack(bars.page, "scrollbar drag", async (p) => {
+    const box = await p.evaluate(() => {
+      const dock = document.querySelector('[data-testid="trial-composer-dock"]');
+      let container = dock.parentElement;
+      while (container && !/(auto|scroll)/.test(getComputedStyle(container).overflowY)) container = container.parentElement;
+      const rect = container.getBoundingClientRect();
+      return { x: rect.right - Math.max((container.offsetWidth - container.clientWidth) / 2, 5), bottom: rect.bottom };
+    });
+    await p.mouse.move(box.x, box.bottom - 40);
+    await p.mouse.down();
+    await p.mouse.move(box.x, box.bottom - 190, { steps: 8 });
+    await p.mouse.up();
+  });
+  await barsBrowser.close();
+}
+({ context, page } = await open());
 
 // Guard fuse, no automatic continue, stream error.
 world.utterances = makeUtterances();
@@ -357,6 +514,8 @@ world.turn = (route) => {
   return route.fulfill({ status: 500, body: "{}" });
 };
 await openHearing(page, baseState({ awaiting: "ai", allowed_actions: ["continue"] }));
+// Kept: observation window for a POST that must NOT be sent on load (openHearing already waited
+// for the page to be quiet).
 await page.waitForTimeout(1500);
 check("no automatic continue on load", posts === 0);
 world.turn = (route) => fulfillSse(route, sseEvent("status", { message: "x" }) + sseEvent("error", { message: "Xin lỗi, đã có lỗi" }));
@@ -407,8 +566,12 @@ await page.evaluate(({ utterance, state }) => {
 }, { utterance: utt(200, 6, "KSV", "Bản luận tội mẫu."), state: nextState });
 world.state = nextState;
 await page.getByTestId("trial-advance").click();
-await page.waitForTimeout(1500);
 const progress = page.getByTestId("trial-observer-progress");
+// The progress shows the server status and at least 1 elapsed second (the clock is what is checked).
+await page.waitForFunction(() => {
+  const text = document.querySelector('[data-testid="trial-observer-progress"]')?.innerText ?? "";
+  return text.includes("Kiểm sát viên luận tội...") && /\b[1-9]\d*s\b/.test(text);
+}, null, { timeout: 5000 }).catch(() => {});
 check("observer turn running: progress shows the status line and elapsed seconds",
   (await progress.isVisible()) && (await progress.innerText()).includes("Kiểm sát viên luận tội...") && /\b[1-9]\d*s\b/.test(await progress.innerText()));
 check("observer turn running: button locked, no advance button",
@@ -512,7 +675,7 @@ await page.evaluate((utterance) => {
 world.state = baseState({ current_step: 11, status: "completed", awaiting: "none", allowed_actions: [], version: 99 });
 const t0 = Date.now();
 await page.getByTestId("trial-advance").click();
-await page.waitForTimeout(3000);
+await page.waitForFunction(() => document.querySelector('[data-testid="trial-composer-locked"]')?.innerText.includes("Đang lập biên bản"), null, { timeout: 10000 }).catch(() => {});
 check("record wait: 'Đang lập biên bản' shown", (await page.getByTestId("trial-composer-locked").innerText()).includes("Đang lập biên bản"));
 await page.getByTestId("trial-finished").waitFor({ timeout: 20000 });
 const waited = (Date.now() - t0) / 1000;
@@ -542,8 +705,7 @@ for (const role of ["ksv", "nguoi_xem"]) {
     && (await page.getByTestId("record-content-label").allInnerTexts()).join() === "Nguyên văn,Tóm tắt,Nguyên văn,Nguyên văn"
     && (await page.getByTestId("record-appendix").innerText()).includes("PHỤ LỤC (ngoài Mẫu số 22-HS)"));
   await page.getByRole("button", { name: "Sao chép văn bản" }).click();
-  await page.waitForTimeout(300);
-  check(`record (${role}): copy gives exactly the server text`, (await page.evaluate(() => navigator.clipboard.readText())) === recordText({ observer: role === "nguoi_xem" }));
+  check(`record (${role}): copy gives exactly the server text`, await clipboardIs(page, recordText({ observer: role === "nguoi_xem" })));
   await page.emulateMedia({ media: "print" });
   check(`record (${role}): print hides banner, buttons and app chrome, keeps the preamble/disclaimers`,
     !(await page.getByTestId("trial-banner").isVisible()) && !(await page.getByRole("button", { name: "In / lưu PDF" }).isVisible())
@@ -605,7 +767,7 @@ check("clerk new: POST body has exactly the 5 fields, user_role thu_ky",
 
 // Step 1: the report, prefilled, with the attendance list and the 100-3000 counter.
 await page.getByTestId("trial-input").waitFor({ timeout: 20000 });
-await page.waitForTimeout(600);
+await page.waitForFunction((text) => document.querySelector('[data-testid="trial-input"]')?.value === text, CLERK_PREFILL, { timeout: 5000 }).catch(() => {});
 const reportBox = page.getByTestId("trial-input");
 check("clerk step 1: textarea prefilled with clerk_report.prefill", (await reportBox.inputValue()) === CLERK_PREFILL);
 check("clerk step 1: header 'Vai của bạn: Thư ký phiên tòa', attendance list with one 'Vắng mặt'",
@@ -659,9 +821,11 @@ await shot(page, "clerk-notes-desktop");
 await notesBox.click();
 await page.keyboard.press("End");
 await notesBox.pressSequentially(" Thêm.", { delay: 120 });
+// Kept: debounce check. 1.2 s after the last key is inside the 2 s quiet period: no PUT yet.
 await page.waitForTimeout(1200);
 const putsWhileTyping = notesPuts().length;
 const savingShown = await waitStatus(sidePanel, "pending", 500);
+// Kept: debounce check. Past the 2 s quiet period, and long enough that a second PUT would show.
 await page.waitForTimeout(2200);
 const typed = `${CLERK_MARK} 1: Chủ tọa khai mạc phiên tòa. Thêm.`;
 check(`clerk notes: no PUT while typing (${putsWhileTyping}), 'Đang lưu...' shown`, putsWhileTyping === 0 && savingShown);
@@ -706,6 +870,7 @@ await page.waitForFunction(() => !document.querySelector('aside [data-testid="tr
 const putsAbandoned = notesPuts().length;
 check("clerk abandoned: notes shown read only, 'Chỉ xem'", !(await notesBox.isEditable()) && (await notesBox.inputValue()).includes("Sau tuyên án")
   && (await notesStatus(sidePanel).innerText()).includes("Chỉ xem"));
+// Kept: observation window longer than the 2 s save debounce for a PUT that must NOT be sent.
 await page.waitForTimeout(2500);
 check("clerk abandoned: no PUT", notesPuts().length === putsAbandoned);
 for (const [width, height] of [[1280, 600], [1920, 1080]]) {
@@ -735,6 +900,7 @@ await page.waitForFunction(() => !document.querySelector('[role="dialog"] [data-
 check("clerk 390px: 'Ghi chép' drawer with the prompt and the saved notes",
   (await drawerBox.inputValue()) === world.clerk.notes && (await notesDrawer.getByTestId("trial-clerk-prompt").isVisible()));
 await drawerBox.fill(`${CLERK_MARK} 2: ghi trên điện thoại, thêm.`);
+// Kept: debounce check. Past the 2 s quiet period with room for a second (duplicate) PUT to show.
 await page.waitForTimeout(2800);
 check("clerk 390px: one PUT for one edit (single saving source), hidden side panel in sync",
   notesPuts().length === 1 && (await page.locator('aside [data-testid="trial-notes-input"]').inputValue()) === `${CLERK_MARK} 2: ghi trên điện thoại, thêm.`);
@@ -748,6 +914,7 @@ resetWorld();
 ({ context, page } = await open());
 await openHearing(page, baseState(), "ksv");
 await openHearing(page, baseState({ current_step: 5, allowed_actions: ["advance:6"], procedure_note: procedureNote(5) }), "nguoi_xem");
+// Kept: observation window for a /notes request that must NOT be made (openHearing waited for quiet).
 await page.waitForTimeout(800);
 check("KSV/Người xem: no /notes request, no notes panel, case file aside unchanged",
   !world.requests.some((r) => r.path.endsWith("/notes")) && (await page.getByTestId("trial-notes").count()) === 0
@@ -815,15 +982,18 @@ check("clerk record: back to 'Soạn' keeps the text", (await iv2.inputValue()) 
 // Cancelled confirm: nothing is sent.
 dialogAnswer = false;
 const bodiesBefore = world.clerkBodies.length;
+const clerkDialogsBefore = dialogMessages.length;
 await finalizeButton.click();
-await page.waitForTimeout(500);
+// The confirm was shown and dismissed; a request would start in the same click handler.
+await waitUntil(() => dialogMessages.length > clerkDialogsBefore);
+await settled(page);
 check("clerk finalise: cancelling the confirm sends nothing", world.clerkBodies.length === bodiesBefore);
 dialogAnswer = true;
 const FINAL_IV3 = `${IV3_TEXT} Bị cáo xin giảm nhẹ.`;
 await iv3.fill(FINAL_IV3);
 await finalizeButton.click();
 await page.getByTestId("trial-record").waitFor({ timeout: 10000 });
-await page.waitForTimeout(300);
+await waitUntil(() => world.clerkBodies.at(-1)?.path === "/record/finalize");
 const lastTwo = world.clerkBodies.slice(-2).map((b) => `${b.method} ${b.path}`);
 check("clerk finalise: saves the draft first (latest text), then POST /record/finalize",
   lastTwo.join() === "PUT /record/draft,POST /record/finalize" && world.clerkBodies.at(-2).body.iv3 === FINAL_IV3);
@@ -834,15 +1004,15 @@ check("clerk finalised: IV.2/IV.3 labelled 'Người học soạn' with the auth
   (await page.getByTestId("record-author-note").first().innerText()).includes("Do Thư ký (người học) ghi")
   && (await page.getByTestId("record-content-label").allInnerTexts()).join() === "Nguyên văn,Người học soạn,Người học soạn,Nguyên văn");
 await page.getByRole("button", { name: "Sao chép văn bản" }).click();
-await page.waitForTimeout(300);
-check("clerk finalised: copy gives the server text", (await page.evaluate(() => navigator.clipboard.readText())) === clerkRecordText({ iv2: world.clerk.iv2, iv3: world.clerk.iv3, finalized: true }));
+check("clerk finalised: copy gives the server text", await clipboardIs(page, clerkRecordText({ iv2: world.clerk.iv2, iv3: world.clerk.iv3, finalized: true })));
 await shot(page, "clerk-record-final-desktop");
 await page.goto(`${BASE}/trial/${FAKE}/record`);
 await page.getByTestId("trial-record").waitFor({ timeout: 20000 });
 check("clerk finalised: reopening shows the view directly", (await page.locator("textarea").count()) === 0 && (await page.getByTestId("clerk-record-status").innerText()).includes("Đã chốt"));
 for (const [width, height] of [[1440, 900], [1920, 1080]]) {
   await page.setViewportSize({ width, height });
-  await page.waitForTimeout(300);
+  await page.waitForFunction((w) => window.innerWidth === w, width, { timeout: 5000 }).catch(() => {});
+  await frames(page);
   const gap = await page.evaluate(() => {
     const card = document.querySelector('[data-testid="trial-record"]');
     let scroller = card.parentElement;
@@ -973,7 +1143,7 @@ check("defendant new: created with exactly the 5 fields, user_role bi_cao",
 // Step 2: the identity question, answer prefilled from pending_question.prefill, no decline.
 const answerBox = page.getByTestId("trial-input");
 await answerBox.waitFor({ timeout: 20000 });
-await page.waitForTimeout(600);
+await page.waitForFunction((text) => document.querySelector('[data-testid="trial-input"]')?.value === text, IDENTITY_PREFILL, { timeout: 5000 }).catch(() => {});
 check("defendant step 2: identity answer prefilled from pending_question.prefill", (await answerBox.inputValue()) === IDENTITY_PREFILL);
 check("defendant step 2: the waiting question quoted with who asks it",
   (await pendingQuote(page).innerText()).includes("Câu hỏi đang chờ · Chủ tọa Nguyễn Văn An") && (await pendingQuote(page).innerText()).includes(q2.pending.text));
@@ -992,7 +1162,7 @@ check("defendant panel: role_brief with the note verbatim first, stance, knowled
   && (await brief.locator("li").count()) === 2 && (await brief.innerText()).includes("Bình tĩnh, hơi lo lắng"));
 check("defendant: the role brief is never put in the answer box", !(await answerBox.inputValue()).includes("Lập trường mẫu"));
 await page.mouse.move(0, 0);
-await page.waitForTimeout(300);
+await animationsDone(page);
 await shot(page, "defendant-step2-desktop");
 await context.close();
 
@@ -1037,8 +1207,10 @@ await page.getByTestId("trial-input").fill("");
 await shot(page, "defendant-step4-desktop");
 world.turn = answerTurn([userUtt(71, 4, "Bị cáo không trả lời câu hỏi này.", { kind: "procedural" }), q4b.utterance], asking(4, q4b, { version: 45 }));
 dialogAnswer = false;
+const declineDialogsBefore = dialogMessages.length;
 await page.getByTestId("trial-decline").click();
-await page.waitForTimeout(500);
+await waitUntil(() => dialogMessages.length > declineDialogsBefore);
+await settled(page);
 check("defendant decline: cancelling the confirm sends nothing", sentTurns.length === 0);
 dialogAnswer = true;
 await page.getByTestId("trial-decline").click();
@@ -1262,11 +1434,8 @@ const ALL_ROLES = ["bi_cao", "chu_toa", "ksv", "luat_su", "nguoi_xem", "thu_ky"]
 const chairBodies = [];
 const chairAside = (page) => page.locator('aside[aria-label="Điều hành và hồ sơ vụ án"]');
 const chairRow = (scope, key) => scope.getByTestId(`chair-item-${key}`);
-const settle = async (page) => {
-  await page.waitForTimeout(250);
-  await page.waitForFunction(() => !document.querySelector('[data-testid="trial-status"]'), null, { timeout: 10000 }).catch(() => {});
-  await page.waitForTimeout(150);
-};
+// After a click that sends a request: wait for the request and the screen update to finish.
+const settle = (page) => settled(page);
 const oneClick = async (page, key, scope = chairAside(page)) => {
   await chairRow(scope, key).getByTestId("chair-use-template").click();
   await settle(page);
@@ -1352,8 +1521,9 @@ await shot(page, "chair-step2-desktop");
 // The step button with required items left: nothing is sent, the missing items are listed and flash.
 let sentBefore = chairBodies.length;
 await page.getByTestId("trial-advance").click();
-await page.waitForTimeout(200);
 const missingLine = page.getByTestId("chair-missing");
+await missingLine.waitFor({ timeout: 5000 }).catch(() => {});
+await settled(page);
 check("chair missing (local): no request sent, list names the 6 required items",
   chairBodies.length === sentBefore && (await missingLine.innerText()).includes("Khai mạc, đọc quyết định") && (await missingLine.innerText()).includes("Người làm chứng cam đoan")
   && !(await missingLine.innerText()).includes("Hỏi yêu cầu triệu tập thêm"));
@@ -1407,7 +1577,7 @@ check("chair remark: the 1.500 cap from presiding.limits", (await (async () => {
 
 // "Tự soạn": the item into the composer with its template, edited, sent with text.
 await chairRow(chairPanel, "kiem_tra_co_mat").getByTestId("chair-compose").click();
-await page.waitForTimeout(200);
+await page.waitForFunction(() => document.querySelector('[data-testid="chair-target"]')?.value === "item:kiem_tra_co_mat", null, { timeout: 5000 }).catch(() => {});
 const coMatTemplate = await page.getByTestId("chair-input").inputValue();
 check("chair 'Tự soạn': the target is the item, its template is in the box, focus on the box",
   (await page.getByTestId("chair-target").inputValue()) === "item:kiem_tra_co_mat" && coMatTemplate.includes(CHAIR_MARK)
@@ -1474,8 +1644,10 @@ check("chair Điều 323: after a round the return is offered, 'còn lượt' an
 await shot(page, "chair-step8-desktop");
 dialogAnswer = false;
 sentBefore = chairBodies.length;
+const returnDialogsBefore = dialogMessages.length;
 await chairRow(chairPanel, "tro_lai_xet_hoi").getByTestId("chair-return").click();
-await page.waitForTimeout(300);
+await waitUntil(() => dialogMessages.length > returnDialogsBefore);
+await settled(page);
 check("chair Điều 323: cancelling the confirm sends nothing", chairBodies.length === sentBefore);
 dialogAnswer = true;
 await chairRow(chairPanel, "tro_lai_xet_hoi").getByTestId("chair-return").click();
@@ -1643,7 +1815,7 @@ await shot(page, "chair-checklist-drawer-mobile");
 await oneClick(page, "moi_hoi_tham_hoi", chairDrawer);
 check("chair 390px: one-click from the drawer sends and closes the drawer", lastBody().item === "moi_hoi_tham_hoi" && (await chairDrawer.count()) === 0);
 await page.getByTestId("trial-advance").click();
-await page.waitForTimeout(400);
+await page.waitForFunction(() => document.querySelector('[role="dialog"] [data-testid="chair-item-hoi_bi_cao"]')?.getAttribute("data-flash") === "true", null, { timeout: 5000 }).catch(() => {});
 check("chair 390px: step button with items missing opens the drawer with the rows flashing",
   (await chairDrawer.count()) === 1 && (await chairRow(chairDrawer, "hoi_bi_cao").getAttribute("data-flash")) === "true");
 await shot(page, "chair-missing-mobile");
@@ -1729,7 +1901,8 @@ await shot(page, "chair-room-empty-1440");
 // Saving without the two schema-required choices: nothing sent, the reason next to each field.
 let roomPutsBefore = decisionBodies.length;
 await page.getByTestId("decision-save").click();
-await page.waitForTimeout(300);
+await page.waitForFunction(() => document.querySelectorAll('[data-testid="decision-unset"]').length === 2, null, { timeout: 5000 }).catch(() => {});
+await settled(page);
 check("chair F2 save without guilt/penalty type: no request, both reasons shown next to their fields",
   decisionBodies.length === roomPutsBefore && (await form.getByTestId("decision-unset").count()) === 2);
 
@@ -1770,7 +1943,8 @@ check("chair F2 edit after save: results marked as the saved draft's", (await ro
 dialogAnswer = false;
 dialogLog.length = 0;
 await page.getByRole("link", { name: "Danh sách phiên tòa" }).first().click();
-await page.waitForTimeout(600);
+await waitUntil(() => dialogLog.some((m) => m.includes("chưa lưu")));
+await settled(page);
 check("chair F2 leave with unsaved edits: asks first; 'cancel' stays on the page with the edit", dialogLog.some((m) => m.includes("chưa lưu"))
   && page.url().endsWith(`/trial/${FAKE}`) && (await form.getByTestId("decision-reasoning").inputValue()) === REASONING);
 dialogAnswer = true;
@@ -1803,12 +1977,13 @@ check("chair F2 assessors: two opinions in the room (agrees / other view), based
   (await assessorPanel.getByTestId("assessor-opinion").count()) === 2 && (await assessorPanel.innerText()).includes("Đồng ý với bản nháp")
   && (await assessorPanel.innerText()).includes("Ý kiến khác") && (await assessorPanel.getByTestId("assessor-based-on").innerText()).includes("Ý kiến dựa trên bản nháp lưu lúc"));
 await page.getByTestId("room-tab-transcript").click();
-await page.waitForTimeout(300);
+await room(page).waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
 const transcriptText = await page.locator("body").innerText();
 check("chair F2 assessors: not in the transcript (no new utterance, no assessor text on the transcript tab)",
   world.utterances.length === utterancesBefore && !transcriptText.includes(ASSESSOR_MARK) && (await room(page).isHidden()));
 await page.getByTestId("room-tab-room").click();
-await page.waitForTimeout(200);
+await room(page).waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+await animationsDone(page);
 await shot(page, "chair-room-assessors-1440");
 
 // Editing after the comments never asks the assessors again.
@@ -1839,12 +2014,12 @@ check("chair F2 step 11: advance body target_step 11; room tab now 'Tuyên án';
 // Writing the judgment: one LLM call - a visible wait with "Hủy chờ".
 chairC.slowMs = 1500;
 await page.getByTestId("pronounce-prepare").click();
-await page.waitForTimeout(500);
+await page.waitForFunction(() => document.querySelector('[data-testid="deliberation-busy"]')?.innerText.includes("Đang soạn lời tuyên án"), null, { timeout: 5000 }).catch(() => {});
 check("chair F2 prepare: the dock shows the server status, elapsed seconds and 'Hủy chờ'", (await page.getByTestId("deliberation-busy").innerText()).includes("Đang soạn lời tuyên án")
   && (await page.getByTestId("deliberation-cancel").isVisible()));
 await shot(page, "chair-pronounce-waiting-1440");
+await page.getByTestId("deliberation-busy").waitFor({ state: "detached", timeout: 10000 }).catch(() => {});
 await settle(page);
-await page.waitForTimeout(1500);
 chairC.slowMs = 0;
 check("chair F2 prepare: body {prepare_pronouncement}; preview shown, source 'hệ thống soạn từ quyết định của bạn', no box to edit it",
   JSON.stringify(lastBody()) === JSON.stringify({ expected_step: 11, expected_version: 67, action: "prepare_pronouncement" })
@@ -1856,7 +2031,7 @@ await shot(page, "chair-pronounce-preview-1440");
 dialogLog.length = 0;
 await page.getByTestId("pronounce-send").click();
 await settle(page);
-await page.waitForTimeout(400);
+await page.getByTestId("trial-finished").waitFor({ timeout: 10000 }).catch(() => {});
 const lastLine = page.locator("[data-seq]").last();
 check("chair F2 pronounce: asks first, body {pronounce}; the hearing ends with 'Mở biên bản'; the judgment is the student's line in the transcript",
   dialogLog.some((m) => m.startsWith("Tuyên án")) && JSON.stringify(lastBody()) === JSON.stringify({ expected_step: 11, expected_version: 68, action: "pronounce" })
@@ -1899,7 +2074,8 @@ chairBodies.length = 0;
   await page.getByTestId("pronounce-prepare").click();
   await page.getByTestId("deliberation-cancel").waitFor({ timeout: 5000 });
   await page.getByTestId("deliberation-cancel").click();
-  await page.waitForTimeout(800);
+  await page.getByTestId("trial-soft-notice").waitFor({ timeout: 5000 }).catch(() => {});
+  await settled(page);
   check("chair F2 'Hủy chờ': the wait ends at once, notice in Vietnamese, GET re-read, the finished preview shows, no error box",
     (await page.getByTestId("deliberation-busy").count()) === 0 && (await page.getByTestId("trial-soft-notice").innerText()).includes("Đã dừng chờ")
     && decisionGets() > gets && (await room(page).getByTestId("pronouncement-preview").count()) === 1 && (await page.getByTestId("trial-error").count()) === 0);
@@ -2024,7 +2200,7 @@ await openRoom(page, { draft: { ...CLEAN_DRAFT, reasoning_summary: "ngắn" }, d
   await shot(page, "chair-room-mobile-390");
   await room(page).getByTestId("decision-reasoning").focus();
   await room(page).getByTestId("decision-reasoning").scrollIntoViewIfNeeded();
-  await page.waitForTimeout(300);
+  await scrollSettled(page);
   const box = await room(page).getByTestId("decision-reasoning").boundingBox();
   const dock2 = await page.getByTestId("trial-composer-dock").boundingBox();
   check("chair F2 390px typing the reasoning: the box is visible above the dock, the save button reachable", box.y < dock2.y && (await page.getByTestId("decision-save").isVisible()));
@@ -2051,7 +2227,7 @@ for (const [width, height] of [[1280, 600], [1440, 900], [1920, 1080]]) {
     scroller.scrollTop = scroller.scrollHeight;
     return { docOverViewport: document.documentElement.scrollHeight - window.innerHeight, belowDock: window.innerHeight - dockEl.getBoundingClientRect().bottom };
   });
-  await page.waitForTimeout(200);
+  await frames(page);
   check(`chair F2 ${width}x${height}: no overflow, the room ≥ 520px wide (${Math.round(roomBox.width)}px), the dock on screen, no empty space under it (${Math.round(gap.belowDock)}px), no page scroll`,
     (await noPageOverflow(page)) && roomBox.width >= 520 && dock.y + dock.height <= height + 1 && gap.belowDock <= 40 && gap.docOverViewport <= 0
     && (await chairAside(page).isVisible()));
@@ -2561,7 +2737,7 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
   ({ context, page } = await open({ viewport: { width, height } }));
   await page.goto(`${BASE}/trial/${FAKE}/record`);
   await page.getByTestId("trial-record").waitFor({ timeout: 20000 });
-  await page.waitForTimeout(500);
+  await settled(page);
   const gap = await page.evaluate(() => {
     const card = document.querySelector('[data-testid="trial-record"]');
     let scroller = card.parentElement;
