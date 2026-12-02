@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.api.chat import router as chat_router
 from app.api.dashboard import router as dashboard_router
 from app.api.health import router as health_router
+from app.api.legal import public_router as public_legal_router
 from app.api.legal import router as legal_router
 from app.api.notes import router as notes_router
 from app.api.trials import router as trials_router
@@ -114,6 +115,7 @@ def create_app() -> FastAPI:
     app.include_router(quiz_router)
     app.include_router(dashboard_router)
     app.include_router(legal_router)
+    app.include_router(public_legal_router)
     app.include_router(notes_router)
     app.include_router(trials_router)
     return app

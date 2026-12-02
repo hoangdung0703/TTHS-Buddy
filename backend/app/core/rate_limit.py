@@ -37,4 +37,20 @@ def _rate_limit_key(request: Request) -> str:
 DEFAULT_RATE_LIMIT = "60/minute"
 LLM_ROUTE_RATE_LIMIT = "10/minute"
 
+# Anonymous public routes (the landing page's article lookup): keyed by client IP, since there is no
+# user, plus one shared ceiling across all IPs as a backstop in case the IP cannot be told apart
+# (e.g. every request appearing to come from the platform proxy). Counters are per worker process.
+PUBLIC_IP_RATE_LIMIT = "20/minute"
+PUBLIC_GLOBAL_RATE_LIMIT = "300/minute"
+
+
+def client_ip(request: Request) -> str:
+    """The client IP for anonymous rate limiting. Behind Render's proxy the socket peer is the
+    proxy, and the proxy APPENDS the address it saw to X-Forwarded-For, so the rightmost entry is
+    the one a client cannot forge (leftmost entries are whatever the client sent)."""
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    return f"ip:{hops[-1] if hops else get_remote_address(request)}"
+
+
 limiter = Limiter(key_func=_rate_limit_key)
