@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 
 import { ArticleLookup } from "@/components/landing/ArticleLookup";
-import { LandingArticleChip } from "@/components/landing/LandingArticleChip";
+import { LandingCitations } from "@/components/landing/LandingCitations";
 import { StepTimeline } from "@/components/landing/StepTimeline";
 import { BackendWarmUp } from "@/components/system/BackendWarmUp";
 import { signInPath } from "@/lib/authRedirect";
@@ -24,7 +24,7 @@ import { cn } from "@/lib/utils";
 
 const TITLE = "TTHS Buddy · Học Tố tụng hình sự";
 const DESCRIPTION =
-  "Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai, dựa trên BLTTHS 2015 sửa đổi. Miễn phí cho sinh viên.";
+  "Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai. Miễn phí cho sinh viên.";
 
 export const metadata: Metadata = {
   title: TITLE,
@@ -82,7 +82,7 @@ const PREVIEW_LINES: { speaker: string; step: number; text: string; side: "left"
 // under the heading for which answers it blocks before sending.
 const CHECK_STEPS: { title: string; text: string }[] = [
   { title: "Câu hỏi", text: "Bạn hỏi bằng lời thường hoặc nêu thẳng số Điều." },
-  { title: "Tra văn bản luật", text: "Tìm các Điều liên quan trong BLTTHS, BLHS và văn bản khác đã nạp." },
+  { title: "Tra văn bản luật", text: "Tìm các Điều liên quan trong văn bản luật đã nạp." },
   { title: "Kiểm tra trích dẫn", text: "Code đối chiếu từng số Điều trong câu trả lời với văn bản vừa tra được." },
   { title: "Câu trả lời", text: "Kèm chip điều luật; bấm vào để đọc toàn văn Điều." }
 ];
@@ -135,7 +135,7 @@ export default function HomePage() {
               Học Tố tụng hình sự bằng cách hỏi, ghi chép và đứng vào phiên tòa
             </h1>
             <p className="mt-5 max-w-xl text-lg leading-relaxed text-foreground/85">
-              Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai, dựa trên BLTTHS 2015 sửa đổi.
+              Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <Link prefetch={false} href={START_HREF} className={primaryButton}>
@@ -150,9 +150,8 @@ export default function HomePage() {
 
           {/* Static chat card: no API call; every claim is checked against the corpus text of the cited Điều. */}
           <figure className="rounded-md border border-rule bg-card shadow-[0_1px_0_hsl(var(--rule))]" data-testid="landing-chat-card" aria-label="Ví dụ một câu hỏi và câu trả lời">
-            <div className="flex items-center justify-between border-b border-rule px-5 py-3">
+            <div className="border-b border-rule px-5 py-3">
               <span className="text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground">Trợ lý AI · ví dụ</span>
-              <span className="text-xs text-muted-foreground">BLTTHS 2015</span>
             </div>
             <div className="flex flex-col gap-4 px-5 py-5">
               <p className="ml-auto max-w-[85%] rounded-md bg-primary px-4 py-2.5 text-sm leading-relaxed text-primary-foreground">
@@ -166,10 +165,13 @@ export default function HomePage() {
                   Nếu bị cáo không trả lời các câu hỏi, Hội đồng xét xử, Kiểm sát viên, người bào chữa tiếp tục hỏi những người khác và xem xét vật chứng, tài liệu có liên quan đến vụ án.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 border-t border-dashed border-rule pt-4">
-                <span className="text-xs text-muted-foreground">Căn cứ:</span>
-                <LandingArticleChip dieu="61" code="bltths" detail="điểm h khoản 2" />
-                <LandingArticleChip dieu="309" code="bltths" detail="khoản 3" />
+              <div className="border-t border-dashed border-rule pt-4">
+                <LandingCitations
+                  items={[
+                    { dieu: "61", code: "bltths" },
+                    { dieu: "309", code: "bltths" }
+                  ]}
+                />
               </div>
             </div>
           </figure>

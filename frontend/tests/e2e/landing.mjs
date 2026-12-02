@@ -7,9 +7,16 @@ import { BASE, check, noPageOverflow, resetWorld, signIn, world } from "./lib.mj
 
 const STEPS = JSON.parse(readFileSync(new URL("../../src/lib/trialSteps.generated.json", import.meta.url), "utf8")).steps;
 const ROLE_KEYS = ["ksv", "luat_su", "bi_cao", "chu_toa", "thu_ky", "nguoi_xem"];
+const chipFor = (page, dieu) => page.getByTestId("landing-citations").getByRole("button", { name: `Điều ${dieu} BLTTHS`, exact: true });
 const NEXT = (path) => `/login?next=${encodeURIComponent(path)}`;
 
-export async function runLandingChecks({ open, shot, waitUntil }) {
+export async function runLandingChecks({ open, shot: rawShot, waitUntil }) {
+  // Screenshots wait for running transitions to end (a condition, not a fixed sleep), so a shot taken
+  // right after a hover, tap or key press shows the settled colours rather than a frame mid-way.
+  const shot = async (page, name) => {
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => null))));
+    await rawShot(page, name);
+  };
   const modal = (page) => page.getByTestId("article-modal");
   const modalText = (page) => modal(page).innerText().catch(() => "");
   // Signs in through the form without assuming where it lands.
@@ -29,10 +36,48 @@ export async function runLandingChecks({ open, shot, waitUntil }) {
     header.includes("TTHS Buddy") && header.includes("Học tập · BLTTHS 2015") && header.includes("Đăng nhập") && header.includes("Vào học thử"));
   check("landing: hero heading and description",
     (await page.getByRole("heading", { level: 1 }).innerText()) === "Học Tố tụng hình sự bằng cách hỏi, ghi chép và đứng vào phiên tòa" &&
-      (await page.getByText("Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai, dựa trên BLTTHS 2015 sửa đổi.").count()) === 1);
+      (await page.getByText("Trợ lý AI trả lời có dẫn điều luật, vở ghi thông minh và phiên tòa giả định nhiều vai.").count()) === 1);
   const card = await page.getByTestId("landing-chat-card").innerText();
   check("landing: static chat card with the question and two article chips",
-    card.includes("Bị cáo có quyền từ chối trả lời câu hỏi không?") && (await page.getByTestId("landing-chip-61").count()) === 1 && (await page.getByTestId("landing-chip-309").count()) === 1);
+    card.includes("Bị cáo có quyền từ chối trả lời câu hỏi không?") && (await chipFor(page, "61").count()) === 1 && (await chipFor(page, "309").count()) === 1);
+  // The chips are Chat's own CitationPill: one text run "Điều N BLTTHS", spaces included.
+  const chipTexts = await page.getByTestId("landing-citations").locator("button").allTextContents();
+  check(`landing: chip labels read "Điều 61 BLTTHS" and "Điều 309 BLTTHS" with their spaces (${chipTexts.join(" | ")})`,
+    chipTexts.length === 2 && chipTexts[0] === "Điều 61 BLTTHS" && chipTexts[1] === "Điều 309 BLTTHS" &&
+      (await chipFor(page, "61").getAttribute("class")) === (await chipFor(page, "309").getAttribute("class")));
+  const chipGaps = await page.getByTestId("landing-citations").evaluate((row) => {
+    const boxes = [...row.children].filter((el) => el.matches("span, button")).map((el) => el.getBoundingClientRect());
+    return boxes.slice(1).map((box, i) => Math.round(box.left - boxes[i].right));
+  });
+  check(`landing: even spacing between "Căn cứ:" and the chips (${chipGaps.join(", ")}px)`, chipGaps.length === 2 && chipGaps[0] === chipGaps[1] && chipGaps[0] > 0);
+  // Data sources and the legal-advice disclaimer are stated once, in the honesty strip; the logo
+  // subtitle keeps "BLTTHS 2015". Metadata does not repeat them.
+  const sources = await page.evaluate(() => {
+    const strip = document.querySelector('[data-testid="landing-honesty"]');
+    const subtitle = [...document.querySelectorAll("header span")].find((el) => el.textContent === "Học tập · BLTTHS 2015");
+    const outside = (needle) => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const hits = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.parentElement.closest("script, style, template, noscript")) continue;
+        if (node.textContent.includes(needle) && !strip.contains(node) && !subtitle?.contains(node)) hits.push(node.textContent.slice(0, 60));
+      }
+      return hits;
+    };
+    const meta = [...document.querySelectorAll('meta[name="description"], meta[property^="og:"], meta[name^="twitter:"]')].map((m) => m.content).join(" ") + document.title;
+    return { bltths2015: outside("BLTTHS 2015"), advice: outside("tư vấn pháp lý"), sourceData: outside("Dữ liệu:"), subtitle: Boolean(subtitle),
+      metaSources: /BLTTHS|BLHS|tư vấn pháp lý/.test(meta) };
+  });
+  check(`landing: "BLTTHS 2015" only in the logo subtitle and the honesty strip (${sources.bltths2015.join(" | ") || "none elsewhere"})`,
+    sources.subtitle && sources.bltths2015.length === 0);
+  check(`landing: "tư vấn pháp lý" and the data-source line only in the honesty strip (${[...sources.advice, ...sources.sourceData].join(" | ") || "none elsewhere"})`,
+    sources.advice.length === 0 && sources.sourceData.length === 0);
+  check("landing: title, description, Open Graph and Twitter metadata name no data source", !sources.metaSources);
+  // No glued words in any link or button name (a flex box drops the whitespace between its items).
+  const glued = (await page.locator("body").ariaSnapshot()).split("\n")
+    .filter((line) => /^\s*- '?(link|button) /.test(line) && /\p{Ll}\p{Lu}|\d\p{L}/u.test(line));
+  const named = (await page.locator("body").ariaSnapshot()).split("\n").filter((line) => /^\s*- '?(link|button) /.test(line)).length;
+  check(`landing: every link and button name has its spaces, ${named} names read (${glued.map((l) => l.trim().slice(0, 60)).join(" | ") || "none glued"})`, glued.length === 0 && named >= 28);
   check("landing: lookup box with the no-sign-in note",
     (await page.getByTestId("landing-lookup").innerText()).includes("Không cần đăng nhập") && (await page.getByPlaceholder("Ví dụ: Điều 173 BLHS").count()) === 1);
   const flow = await page.getByTestId("landing-check-flow").innerText();
@@ -40,9 +85,17 @@ export async function runLandingChecks({ open, shot, waitUntil }) {
     ["Câu hỏi", "Tra văn bản luật", "Kiểm tra trích dẫn", "Câu trả lời"].every((t) => flow.includes(t)) && (await page.getByTestId("landing-check-reject").innerText()).includes("Dẫn sai → loại"));
   check("landing: six role cards and a 4-line static preview",
     (await page.getByTestId("landing-roles").locator("a").count()) === 6 && (await page.getByTestId("landing-preview").locator("ol > li").count()) === 4);
-  const stepButtons = await page.getByTestId("landing-timeline").locator("button").allInnerTexts();
+  const stepButtons = await page.getByTestId("landing-timeline").locator("ol button").allInnerTexts();
   check("landing: timeline has the 11 step titles of the state machine, in order",
     stepButtons.length === 11 && stepButtons.every((text, i) => text.includes(STEPS[i].title)));
+  const preselected = await page.getByTestId("landing-timeline").evaluate((root) => ({
+    current: [...root.querySelectorAll('[aria-current="step"]')].map((el) => el.dataset.testid),
+    note: root.querySelector('[data-testid="landing-step-note"]')?.innerText ?? "",
+    hint: root.querySelector("p")?.textContent
+  }));
+  check("timeline: step 1 is chosen on load, its note fills the panel, the hint line sits above the steps",
+    preselected.current.join() === "landing-step-1" && preselected.note.includes(STEPS[0].title) && preselected.note.includes(STEPS[0].note.slice(0, 60)) &&
+      preselected.hint === "Chọn một bước để xem chú giải" && !(await page.getByTestId("landing-step-panel").innerText()).includes("Chọn một bước"));
   check("landing: Vở ghi and Trắc nghiệm cards",
     (await page.getByTestId("landing-feature-notes").innerText()).includes("Ghi chép và hỏi lại ngay trong ghi chú của bạn") &&
       (await page.getByTestId("landing-feature-quiz").innerText()).includes("Ôn tập theo chương"));
@@ -68,7 +121,7 @@ export async function runLandingChecks({ open, shot, waitUntil }) {
   // ------------------------------------------------------------------ chips open the real ArticleModal
   for (const dieu of ["61", "309"]) {
     world.publicLegalRequests = [];
-    const chip = page.getByTestId(`landing-chip-${dieu}`);
+    const chip = chipFor(page, dieu);
     await chip.click();
     await modal(page).waitFor({ timeout: 5000 });
     const loaded = await waitUntil(async () => (await modalText(page)).includes(`Tiêu đề giả định ${dieu}`));
@@ -122,14 +175,25 @@ export async function runLandingChecks({ open, shot, waitUntil }) {
   world.publicLegal = "ok";
 
   // ------------------------------------------------------------------ timeline notes (desktop hover)
-  await page.getByTestId("landing-step-4").hover();
   const panel = page.getByTestId("landing-step-panel");
+  const panelHeights = [Math.round((await panel.boundingBox()).height)];
+  await page.getByTestId("landing-step-4").hover();
   check("timeline 1440: hovering step 4 shows its title and procedure note in the panel",
     await waitUntil(async () => { const text = await panel.innerText(); return text.includes(STEPS[3].title) && text.includes(STEPS[3].note.slice(0, 60)); }));
   await page.getByTestId("landing-step-11").hover();
   check("timeline 1440: moving to step 11 switches the note",
     await waitUntil(async () => (await panel.innerText()).includes(STEPS[10].note.slice(0, 60))));
-  await shot(page, "landing-timeline-hover");
+  panelHeights.push(Math.round((await panel.boundingBox()).height));
+  await page.getByTestId("landing-step-11").focus();
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  check("timeline 1440: arrow keys move the chosen step (11 → 9) and the focus with it",
+    (await waitUntil(async () => (await page.getByTestId("landing-step-9").getAttribute("aria-current")) === "step")) &&
+      (await page.getByTestId("landing-step-9").evaluate((el) => el === document.activeElement)) && (await panel.innerText()).includes(STEPS[8].note.slice(0, 60)));
+  panelHeights.push(Math.round((await panel.boundingBox()).height));
+  check(`timeline 1440: the note panel keeps one height whatever the step (${panelHeights.join(", ")}px)`, new Set(panelHeights).size === 1);
+  await page.getByTestId("landing-step-9").scrollIntoViewIfNeeded();
+  await shot(page, "landing-timeline-1440x900");
 
   // ------------------------------------------------------------------ role cards link to /trial/new
   const hrefs = await Promise.all(ROLE_KEYS.map((key) => page.getByTestId(`landing-role-${key}`).getAttribute("href")));
@@ -194,11 +258,20 @@ export async function runLandingChecks({ open, shot, waitUntil }) {
     }).length);
     check(`landing ${width}x${height}: no horizontal scroll, nothing outside the viewport (${wide})`, (await noPageOverflow(page)) && wide === 0);
     if (width === 390) {
+      const mobilePanel = page.getByTestId("landing-step-panel");
+      const before = Math.round((await mobilePanel.boundingBox()).height);
+      await page.getByTestId("landing-step-9").scrollIntoViewIfNeeded();
       await page.getByTestId("landing-step-9").click();
-      const note = page.locator("#landing-step-note-9");
-      check("timeline 390: tapping step 9 opens its note under the step (vertical list)",
-        (await waitUntil(() => note.isVisible())) && (await note.innerText()).includes(STEPS[8].note.slice(0, 60)) &&
-          !(await page.getByTestId("landing-step-panel").isVisible()));
+      const inView = () => mobilePanel.evaluate((el) => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= window.innerHeight; });
+      check("timeline 390: tapping step 9 shows its note in the panel right under the list, in view",
+        (await waitUntil(async () => (await mobilePanel.innerText()).includes(STEPS[8].note.slice(0, 60)))) && (await waitUntil(inView)));
+      await page.getByTestId("landing-step-2").scrollIntoViewIfNeeded();
+      await page.getByTestId("landing-step-2").click();
+      check("timeline 390: tapping another step brings the panel back into view with its note",
+        (await waitUntil(async () => (await mobilePanel.innerText()).includes(STEPS[1].note.slice(0, 60)))) && (await waitUntil(inView)));
+      const after = Math.round((await mobilePanel.boundingBox()).height);
+      check(`timeline 390: the panel height does not change between steps (${before} → ${after}px)`, before === after);
+      await shot(page, "landing-timeline-390x844");
       const firstTwo = await Promise.all([1, 2].map((n) => page.getByTestId(`landing-step-${n}`).boundingBox()));
       check("timeline 390: steps stack vertically", firstTwo[1].y > firstTwo[0].y + firstTwo[0].height - 1 && Math.abs(firstTwo[1].x - firstTwo[0].x) < 1);
     }
