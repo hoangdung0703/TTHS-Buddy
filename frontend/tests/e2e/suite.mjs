@@ -2366,6 +2366,9 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
   const selectedBefore = await page.getByTestId("role-luat_su").getByRole("radio").getAttribute("aria-checked");
   await opener.click();
   await page.getByTestId("article-modal").waitFor({ timeout: 5000 });
+  // Measure the dialog only once its text has loaded: the loading state is shorter, and the box
+  // then grows over a point that was outside it (seen once in three full runs).
+  await lawDialogWait(page, () => document.querySelector('[data-testid="article-modal"]')?.textContent.includes("Đoạn điều luật giả định số 30") === true);
   // A backdrop point over the Luật sư card, outside the dialog box.
   const luatSuBox = await page.getByTestId("role-luat_su").boundingBox();
   const modalBox = await page.getByTestId("article-modal").boundingBox();
