@@ -87,7 +87,9 @@ class Grounding:
             self.pairs.add((document, dieu))
             if document not in CORE_DOCUMENTS:
                 self.other_numbers.add(dieu)
-            for citation in extract_citations(payload.get("chunk_text") or ""):
+            # Corpus text keeps the PDF's line wraps ("Điều 164 của Bộ luật\nnày"); the parser stops
+            # at a newline, so the wrap is undone first (measured 2026-12-02: a false finding).
+            for citation in extract_citations(" ".join((payload.get("chunk_text") or "").split())):
                 if citation.law == OTHER_LAW:
                     continue
                 ref_document = citation.law or document

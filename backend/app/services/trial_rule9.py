@@ -31,8 +31,12 @@ _LAW_NAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"bộ\s+luật\s+tố\s+tụng\s+hình\s+sự|bltths|\btths\b", re.IGNORECASE), BLTTHS_DOCUMENT),
     (re.compile(r"bộ\s+luật\s+hình\s+sự|\bblhs\b", re.IGNORECASE), BLHS_DOCUMENT),
 )
+# "luật" alone names another statute ("Luật Tổ chức Tòa án nhân dân"), but not inside the common
+# nouns "điều luật" / "pháp luật" ("Điều 21 là điều luật quy định ..." is not another law -
+# measured 2026-12-02, docs/rule9-stream).
 _OTHER_LAW_PATTERN = re.compile(
-    r"\b(?:luật|nghị\s+quyết|nghị\s+định|thông\s+tư|quyết\s+định|hiến\s+pháp|quy\s+chế)\b", re.IGNORECASE
+    r"\b(?:(?<!điều\s)(?<!pháp\s)luật|nghị\s+quyết|nghị\s+định|thông\s+tư|quyết\s+định|hiến\s+pháp|quy\s+chế)\b",
+    re.IGNORECASE,
 )
 # Khoản/điểm written immediately before "Điều N": "điểm b, s khoản 1", "khoản 1, khoản 2".
 _KHOAN_DIEM_TAIL = re.compile(

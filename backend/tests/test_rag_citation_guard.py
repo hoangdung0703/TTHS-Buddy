@@ -85,6 +85,20 @@ class PairCheckTest(unittest.TestCase):
         g = guard.grounding_from_payloads([p(BLTTHS_DOCUMENT, "86", "Điều 86. Chứng cứ ... theo Điều 87 của Bộ luật này")])
         self.assertTrue(guard.check("Nguồn chứng cứ theo Điều 87 Bộ luật Tố tụng hình sự", g).ok)
 
+    def test_line_wrapped_cross_reference_in_corpus_text_is_still_its_own_code(self):
+        # Measured 2026-12-02 (eval p2): Điều 153 BLTTHS's text is wrapped as "Điều 164 của Bộ luật\nnày";
+        # the parser stopped at the newline, read "luật" as another statute, and flagged Điều 164.
+        text = "2. Cơ quan ... ra quyết định khởi tố vụ án hình sự trong trường hợp quy định tại Điều 164 của Bộ luật\nnày."
+        g = guard.grounding_from_payloads([p(BLTTHS_DOCUMENT, "153", text)])
+        self.assertTrue(guard.check("trong trường hợp quy định tại Điều 164 BLTTHS 2015", g, set()).ok)
+
+    def test_dieu_luat_common_noun_is_not_another_statute(self):
+        g = guard.grounding_from_payloads([p(BLHS_DOCUMENT, "21")])
+        result = guard.check("(Điều 21 là điều luật quy định về tình trạng không có năng lực trách nhiệm hình sự)", g)
+        self.assertEqual(kinds(result), ([], []))
+        self.assertEqual(guard.cited_pairs("(Điều 21 là điều luật quy định ...)", [p(BLHS_DOCUMENT, "21")]),
+                         {(BLHS_DOCUMENT, "21")})
+
     def test_lists_and_khoan_diem_prefixes_parse_per_number(self):
         g = guard.grounding_from_payloads([p(BLHS_DOCUMENT, "51"), p(BLHS_DOCUMENT, "52"), p(BLTTHS_DOCUMENT, "280")])
         self.assertTrue(guard.check("Áp dụng Điều 51, 52 Bộ luật Hình sự", g).ok)
