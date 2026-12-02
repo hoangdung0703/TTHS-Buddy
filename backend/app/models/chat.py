@@ -42,7 +42,8 @@ class ChatSuggestionsResponse(BaseModel):
 
 
 # POST /api/chat/query is SSE (Phase 4 Extension) - one of these is the "data" payload of each
-# event, in order: answer_delta (one or more) -> citations -> suggested_followups -> done (the
+# event, in order: status (0..n) -> answer_delta (one, after rule 9 - docs/rule9-stream) ->
+# citations -> suggested_followups -> done (the
 # aggregate-structure and no-context-blocks cases emit citations, always empty, before their
 # single answer_delta instead - see rag_service.stream_answer_question for the full order
 # guarantee and why citations otherwise wait for the complete answer). intent=answer_evaluation

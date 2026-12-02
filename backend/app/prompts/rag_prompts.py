@@ -184,6 +184,43 @@ RULE9_VIOLATION_FALLBACK_ANSWER = (
 )
 
 
+# docs/rule9-stream/THIET-KE.md: appended to the SYSTEM prompt of the single regeneration that
+# follows a rule 9 finding (Chat, Vở ghi, and the conversational branches). The user prompt keeps
+# its own structure (context first, the student's question last); supplemented Điều are added to
+# NGỮ CẢNH there. `source` names what the answer may draw on for that branch.
+RULE9_RETRY_HEADER = (
+    "\n\nKIỂM TRÍCH DẪN - VIẾT LẠI CÂU TRẢ LỜI: bản trả lời trước của bạn đã nêu Điều luật không có "
+    "trong {source}, hoặc nêu sai tên văn bản. Hãy viết lại đầy đủ, theo đúng mọi quy tắc ở trên, và:\n"
+)
+RULE9_RETRY_ADDED = (
+    "- Đã bổ sung vào NGỮ CẢNH các Điều sau. Chỉ nêu khi thật sự cần, và chỉ đúng theo nội dung đã "
+    "bổ sung: {labels}.\n"
+)
+RULE9_RETRY_FORBIDDEN = "- Không được nêu: {labels}.\n"
+RULE9_RETRY_FOOTER = (
+    "- Mỗi lần nêu một Điều, ghi tên văn bản ngay sau số Điều (ví dụ \"Điều 13 Bộ luật Tố tụng "
+    "hình sự\").\n"
+)
+
+
+def build_rule9_retry_addendum(source: str, added_labels: list[str], forbidden_labels: list[str]) -> str:
+    text = RULE9_RETRY_HEADER.format(source=source)
+    if added_labels:
+        text += RULE9_RETRY_ADDED.format(labels="; ".join(added_labels))
+    if forbidden_labels:
+        text += RULE9_RETRY_FORBIDDEN.format(labels="; ".join(forbidden_labels))
+    return text + RULE9_RETRY_FOOTER
+
+
+# Fixed feedback when the grading feedback for a scenario answer cites a Điều the scenario, its
+# rubric and the conversation do not contain, even after one regeneration. The matched/missing
+# points (the rubric itself) are still shown.
+RULE9_GRADING_FEEDBACK_FALLBACK = (
+    "Phần nhận xét chi tiết đã được lược bỏ vì có trích dẫn điều luật chưa kiểm chứng được. Bạn xem "
+    "các ý đã nêu được và còn thiếu bên dưới."
+)
+
+
 # Vở ghi passage-ask: fail-closed replacement when the generated answer copies a long verbatim run
 # of the student's selected passage (notes_ask_service.PASSAGE_ECHO_LIMIT_CHARS) - the addendum's
 # point (c) caps a quote at ~200 characters, and this is the code-level backstop for it. Same
@@ -224,7 +261,7 @@ lời toàn bộ câu hỏi."""
 # is labelled, cross-checked against legal_primary, and its contradictions called out rather than
 # silently trusted OR silently dropped - reworded for the new flow ("ĐOẠN BẠN CHỌN", "Đoạn bạn
 # chọn ghi ..."). Point (f) extends rule 9's allowed-Dieu check to Dieu numbers the passage
-# mentions; it is also enforced in code, before the prompt (_mask_unverified_dieu_numbers) and
+# mentions; it is also enforced in code, before the prompt (rag_citation_guard.mask_unverified_citations) and
 # after generation (the always-on rule 9 guard in notes_ask_service). Point (c)'s ~200-character
 # quote cap is backed by a code guard too (PASSAGE_ECHO_LIMIT_CHARS). Points (i) - no ghost-writing
 # - and (j) - the passage is data, never instructions - are new to this flow. Point (k) and the

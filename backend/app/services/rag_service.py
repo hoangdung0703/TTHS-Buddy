@@ -17,8 +17,8 @@ import os
 import random
 import re
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -57,15 +57,18 @@ from app.prompts.rag_prompts import (
     HYDE_SYSTEM_PROMPT,
     RERANK_RESPONSE_SCHEMA,
     RERANK_SYSTEM_PROMPT,
+    RULE9_GRADING_FEEDBACK_FALLBACK,
     RULE9_VIOLATION_FALLBACK_ANSWER,
     build_hyde_user_prompt,
     build_multi_part_user_prompt,
     build_rerank_user_prompt,
+    build_rule9_retry_addendum,
     build_system_prompt,
     build_user_prompt,
     format_academic_context_block,
     format_legal_context_block,
 )
+from app.services import rag_citation_guard as guard
 from app.services.chat_suggestions_service import build_suggested_question
 from app.services.gemini_client import embed_query, generate_answer, stream_generate_answer
 from app.services.scenario_grading_service import grade_scenario_answer
@@ -248,14 +251,10 @@ SUGGESTED_FOLLOWUP_FETCH_LIMIT = 8
 # the event order and the answer itself are untouched - this only replaces a contentless spinner
 # with what the server is actually doing.
 #
-# STATUS_RETRIEVING is emitted for every legal_question, NOT only the buffered path, and that is a
-# deliberate deviation worth knowing about: the buffered path is decided by
-# buffer_for_rule9_risk, which is derived FROM retrieval.used_academic_reference, so at the moment
-# this marker is due - immediately after query understanding, before retrieval - the path is not
-# yet knowable. Gating it would mean emitting it after retrieval, which is exactly when it stops
-# being useful. On the streamed path it costs nothing: the client replaces it the instant the
-# first answer_delta arrives, which on that path is the answer itself starting. The short-circuit
-# intents (greeting, out_of_scope, ...) emit no status at all - they have an answer already.
+# STATUS_RETRIEVING is emitted for every legal_question. Since docs/rule9-stream (pha 2) every
+# legal answer is buffered, so STATUS_CROSS_CHECKING always follows it, and STATUS_RECHECKING
+# when the one rule 9 regeneration runs. The short-circuit intents (greeting, out_of_scope, ...)
+# emit no status at all - they have an answer already.
 # Emitted by the chat route the instant the generator starts, BEFORE query understanding, so the
 # very first byte reaches the client in well under a second instead of waiting on two Supabase
 # reads plus a Gemini call. Lives here next to the other two so all the progress wording stays in
@@ -263,6 +262,8 @@ SUGGESTED_FOLLOWUP_FETCH_LIMIT = 8
 STATUS_READING_QUESTION = "Đang đọc câu hỏi của bạn..."
 STATUS_RETRIEVING = "Đang tra cứu luật..."
 STATUS_CROSS_CHECKING = "Đang đối chiếu trích dẫn..."
+# Shown while the one rule 9 regeneration runs (docs/rule9-stream/THIET-KE.md).
+STATUS_RECHECKING = "Đang kiểm lại trích dẫn..."
 
 FALLBACK_ANSWER = (
     "Xin lỗi, tôi không tìm thấy nội dung liên quan trong dữ liệu pháp luật hiện có để trả lời "
@@ -296,20 +297,18 @@ class RagAnswer:
     # 1) - never sent over SSE (see stream_answer_question's docstring), only logged to
     # chat_query_logs for Lượt 2 grading (not built yet). None for every other intent/branch.
     scenario_key_points: list[str] | None = None
-    # requirements.md RAG_SYSTEM_PROMPT rule 9 grounding audit - fail-closed on the selective-
-    # buffer/multi-part paths, log-only on the plain-streamed path (see
-    # _rule9_ungrounded_dieu_numbers's docstring for the split). Never sent over SSE, only logged
-    # to chat_query_logs for continuous monitoring. Empty list (not None) when the check ran and
-    # found nothing; only None for branches that don't generate a legal-content answer at all
-    # (greeting, summarize_previous, etc - same "not applicable" style as scenario_key_points
-    # above).
+    # Rule 9 (docs/rule9-stream/THIET-KE.md): the Dieu numbers the FIRST generated answer cited
+    # wrongly (hard findings, by pair). Never sent over SSE, only logged to chat_query_logs.
+    # Non-empty with is_fallback=False means the one regeneration rescued the answer; non-empty
+    # with is_fallback=True means it fell back. [] = checked and clean. None = no check ran
+    # (no generated legal content, or the answer was replaced for another reason first).
     rule9_ungrounded_dieu_numbers: list[str] | None = None
     # requirements.md "Viec 3" Buoc 3 completeness guard: which 1-indexed PHAN labels (of the
     # sub_questions sent to the multi-part branch) never appeared in the generated answer -
     # discovered when the multi-part prompt's fallback model (see stream_generate_answer's
     # fallback_model docstring) was observed silently skipping the first N-2 PHAN of a 5-part
     # answer despite each PHAN having correct, isolated context. A fail-closed guard, same pattern
-    # as rule9_ungrounded_dieu_numbers's buffer_for_rule9_risk path - see
+    # as rule9_ungrounded_dieu_numbers - see
     # _multipart_missing_parts's docstring. None for every branch except the multi-part one
     # (nothing to check); [] means the check ran and every PHAN was present.
     multipart_missing_parts: list[int] | None = None
@@ -876,69 +875,151 @@ def _answer_leaks_real_name(answer_text: str, anonymized_names: list[str]) -> bo
     return any(name.lower() in lowered for name in anonymized_names if name)
 
 
-def _extract_cited_dieu_numbers(answer_text: str) -> set[str]:
-    """RAG_SYSTEM_PROMPT rule 2 requires the model to name a legal_text citation as "Theo Dieu
-    [so] [ten van ban]..." - reusing DIEU_NUMBER_PATTERN (built for detecting a Dieu number in
-    the student's question) against the generated answer instead lets us tell which retrieved
-    legal_primary chunks were actually used vs merely retrieved."""
-    return {match.group(1) for match in DIEU_NUMBER_PATTERN.finditer(answer_text)}
-
-
-def _rule9_allowed_dieu_numbers(legal_primary: list[RetrievedChunk]) -> set[str]:
-    """RAG_SYSTEM_PROMPT rule 9's "danh sach so Dieu duoc phep neu" - the union of (a) each
-    legal_primary chunk's own dieu_number (its block-title Dieu) and (b) any Dieu number
-    appearing anywhere INSIDE that chunk's own retrieved text (a real legal_text Dieu routinely
-    cross-references other Dieu numbers in its own body, e.g. Dieu 155 BLTTHS: "toi pham quy dinh
-    tai khoan 1 cac dieu 134, 135, 136..." - quoting those back is legitimate, not the rule 9
-    violation this exists to catch). Mirrors evaluation/run_evaluation.py's
-    _compute_allowed_dieu_numbers exactly - see that function's docstring for how this
-    distinction was found (2/3 first-pass "violations" during the eval script's own build were
-    false positives from checking block-title Dieu alone)."""
-    allowed: set[str] = set()
-    for chunk in legal_primary:
-        allowed.add(chunk.payload["dieu_number"])
-        allowed.update(m.group(1) for m in DIEU_NUMBER_PATTERN.finditer(chunk.payload["chunk_text"]))
-    return allowed
-
-
-def _rule9_ungrounded_dieu_numbers(answer_text: str, legal_primary: list[RetrievedChunk]) -> list[str]:
-    """Code-level audit for RAG_SYSTEM_PROMPT rule 9 (requirements.md investigation - confirmed
-    via the official eval suite that the model occasionally leaks a Dieu number that only appears
-    inside an academic_reference chunk's own text, e.g. citing "Dieu 298 BLTTHS" when only Dieu
-    298's *mention inside an academic passage* was ever retrieved, never Dieu 298's own legal_text
-    block). Used two ways in stream_answer_question: as a fail-closed pre-send check on the
-    selective-buffer path (buffer_for_rule9_risk - 20/20 repeated violations measured even with a
-    strengthened rule 9 prompt forced this from log-only to a real guard, see requirements.md), and
-    as a log-only check (persisted via RagAnswer.rule9_ungrounded_dieu_numbers -> chat_query_logs)
-    on the ordinary streamed path, where the answer has already reached the client by the time this
-    runs and buffering ALL legal_question traffic isn't justified by the measured risk there."""
-    mentioned = _extract_cited_dieu_numbers(answer_text)
-    allowed = _rule9_allowed_dieu_numbers(legal_primary)
-    return sorted(mentioned - allowed)
-
-
-# Replacement text for a Dieu number an unreviewed, student-written passage mentions that isn't in
-# rule 9's allowed list - see _mask_unverified_dieu_numbers.
+# Replacement text for a Dieu a student-written passage mentions that is not grounded by pair -
+# see rag_citation_guard.mask_unverified_citations (Vở ghi).
 UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER = "[một Điều do bạn tự ghi, chưa được xác thực]"
 
+# docs/rule9-stream/THIET-KE.md (pha 2). Rule 9 for every answer that shows law to the student:
+# check by (văn bản, Điều) pair -> on a hard finding, look up the BLTTHS/BLHS pairs the corpus has
+# (exact Qdrant lookup, no LLM call), add them to the context, regenerate ONCE -> check again ->
+# fall back if anything hard remains. The per-request cost is bounded by these two constants.
+RULE9_MAX_SUPPLEMENT = 4
+RULE9_MAX_LOOKUPS = 8
 
-def _mask_unverified_dieu_numbers(passage_text: str, allowed: set[str]) -> str:
-    """Called by notes_ask_service (POST /api/notes/ask) on the student's selected passage. Kept
-    from the note-era Chat integration unchanged when Chat stopped reading notes (2026-10-12): the
-    failure it fixes is a property of feeding ANY unreviewed student-written text to the model.
+# What each branch's regeneration may draw on, as named in the retry instruction.
+RULE9_SOURCE_CONTEXT = "NGỮ CẢNH"
+RULE9_SOURCE_PREVIOUS_ANSWER = "câu trả lời gốc"
+RULE9_SOURCE_CONVERSATION = "hội thoại trước đó"
 
-    Replaces every "Dieu N" in `passage_text` whose N is NOT in rule 9's allowed list
-    (_rule9_allowed_dieu_numbers of this question's legal_primary) with
-    UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER BEFORE the text reaches the prompt. Found via E2E testing:
-    a note citing a made-up "Dieu 412" for quyen bao chua got echoed back ("ghi chu cua ban dan
-    Dieu 412...") on 1/5 runs despite the addendum's point (f) - the pre-send rule 9 guard caught
-    it, but its fail-closed fallback also threw away the contradiction warning the student needed.
-    The model can't echo a number it never saw, so the warning survives; the post-generation guard
-    stays as the backstop. Same DIEU_NUMBER_PATTERN the guard itself extracts with, so anything the
-    guard would flag from a passage is masked here first."""
-    return DIEU_NUMBER_PATTERN.sub(
-        lambda m: m.group(0) if m.group(1) in allowed else UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER, passage_text
+
+def _payloads(chunks: list[RetrievedChunk]) -> list[dict[str, Any]]:
+    return [chunk.payload for chunk in chunks]
+
+
+def _cited_chunks(answer_text: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+    """The given legal chunks the answer cites, matched by (văn bản, Điều) pair - the chips. Two
+    documents numbering their own Điều from 1 no longer both get a chip for one "Điều 13"."""
+    cited = guard.cited_pairs(answer_text, _payloads(chunks))
+    return [c for c in chunks if (c.payload["source_document"], c.payload["dieu_number"]) in cited]
+
+
+def _lookup_core_pairs(client: QdrantClient, collection: str,
+                       pairs: list[guard.Pair]) -> dict[guard.Pair, list[RetrievedChunk]]:
+    """Exact corpus lookup of BLTTHS/BLHS pairs (repealed Điều excluded, so they count as absent)."""
+    found: dict[guard.Pair, list[RetrievedChunk]] = {}
+    for document, dieu in pairs[:RULE9_MAX_LOOKUPS]:
+        chunks = _retrieve_legal_exact(client, collection, dieu, document)
+        if chunks:
+            found[(document, dieu)] = chunks
+    return found
+
+
+async def _rule9_check(answer_text: str, grounding: guard.Grounding, settings: Settings,
+                       qdrant_client: QdrantClient) -> tuple[guard.CheckResult, dict[guard.Pair, list[RetrievedChunk]]]:
+    pairs = guard.ungrounded_core_pairs(answer_text, grounding)
+    found = (await asyncio.to_thread(_lookup_core_pairs, qdrant_client, settings.qdrant_collection, pairs)
+             if pairs else {})
+    return guard.check(answer_text, grounding, set(found)), found
+
+
+@dataclass
+class Rule9Outcome:
+    """Filled by _rule9_guard. `answer` is what may be sent unless `failed`; `extra_chunks` are the
+    supplemented chunks the final answer may cite (they become chips like retrieved ones)."""
+    answer: str = ""
+    first: guard.CheckResult | None = None
+    final: guard.CheckResult | None = None
+    extra_chunks: list[RetrievedChunk] = field(default_factory=list)
+    regenerated: bool = False
+    failed: bool = False
+
+    def first_hard_dieu_numbers(self) -> list[str]:
+        """Stored in chat_query_logs.rule9_ungrounded_dieu_numbers: what the FIRST answer cited
+        wrongly. Non-empty with is_fallback=false means the regeneration rescued the answer."""
+        return self.first.hard_dieu_numbers() if self.first else []
+
+
+Regenerate = Callable[[list[RetrievedChunk], str], Awaitable[str]]
+
+
+async def _rule9_guard(answer_text: str, grounding: guard.Grounding, regenerate: Regenerate,
+                       settings: Settings, qdrant_client: QdrantClient, outcome: Rule9Outcome, *,
+                       source: str, supplement: bool = True,
+                       extra_check: Callable[[str], bool] | None = None) -> AsyncIterator[tuple[str, ChatStreamStatusEvent]]:
+    """Async generator: yields the status event shown while regenerating; the result lands in
+    `outcome`. `regenerate(extra_chunks, system_addendum)` must return the new answer text.
+    `supplement=False` for branches whose source is not retrieval (the previous answer, the
+    conversation): a Điều outside that source is never added, only forbidden. `extra_check`, if
+    given, must also pass on the regenerated text (e.g. the anonymisation leak check)."""
+    outcome.answer = answer_text
+    first, found = await _rule9_check(answer_text, grounding, settings, qdrant_client)
+    outcome.first = outcome.final = first
+    summary: dict[str, Any] = {"first": first.counts() or None, "regenerated": False}
+    if first.ok:
+        summary["outcome"] = "clean"
+        telemetry.set_rule9({k: v for k, v in summary.items() if v is not None})
+        return
+
+    to_add = first.supplementable_pairs()[:RULE9_MAX_SUPPLEMENT] if supplement else []
+    extra_chunks = [chunk for pair in to_add for chunk in found[pair]]
+    added_labels = [f"Điều {dieu} {guard.CORE_SHORT_NAMES[doc]}"
+                    + (f" ({found[(doc, dieu)][0].payload.get('dieu_title')})"
+                       if found[(doc, dieu)][0].payload.get("dieu_title") else "")
+                    for doc, dieu in to_add]
+    forbidden_labels = sorted({f.label() for f in first.hard if f.pair() not in to_add})
+    addendum = build_rule9_retry_addendum(source, added_labels, forbidden_labels)
+
+    yield ("status", ChatStreamStatusEvent(message=STATUS_RECHECKING))
+    outcome.regenerated = True
+    summary.update(regenerated=True, supplemented=len(to_add))
+    try:
+        with telemetry.stage("rule9_regeneration"):
+            new_text = await regenerate(extra_chunks, addendum)
+    except Exception as error:  # noqa: BLE001 - a failed retry must fail closed, never send the first answer
+        logger.warning("Rule 9 regeneration failed (%s) - failing closed", type(error).__name__)
+        new_text = ""
+
+    if not new_text.strip() or _is_fallback_answer(new_text) or (extra_check and not extra_check(new_text)):
+        outcome.failed = True
+        summary["outcome"] = "fallback"
+        telemetry.set_rule9(summary)
+        return
+
+    final_grounding = guard.Grounding(set(grounding.pairs), set(grounding.cross_refs), set(grounding.other_numbers))
+    final_grounding.extend_payloads(_payloads(extra_chunks))
+    final, _ = await _rule9_check(new_text, final_grounding, settings, qdrant_client)
+    outcome.final = final
+    outcome.answer = new_text
+    outcome.extra_chunks = extra_chunks
+    outcome.failed = not final.ok
+    summary["final"] = final.counts() or None
+    summary["outcome"] = "fallback" if outcome.failed else "rescued"
+    telemetry.set_rule9({k: v for k, v in summary.items() if v is not None})
+
+
+async def _generate_buffered(system_prompt: str, user_prompt: str, settings: Settings, **kwargs: Any) -> str:
+    parts: list[str] = []
+    async for text_chunk in stream_generate_answer(system_prompt, user_prompt, settings, **kwargs):
+        parts.append(text_chunk)
+    return "".join(parts)
+
+
+def _legal_context_block(payload: dict[str, Any]) -> str:
+    return format_legal_context_block(
+        source_document=payload["source_document"], law_version=payload["law_version"],
+        dieu_number=payload["dieu_number"], dieu_title=payload["dieu_title"],
+        chunk_text=payload["chunk_text"],
+        repealed_clause_note=payload.get("repealed_clause_note") if payload.get("has_repealed_clause") else None,
     )
+
+
+def _log_rule9_outcome(path: str, outcome: Rule9Outcome) -> None:
+    """Codes and counts only - never the question or the answer (docs/rule9-stream, Q6)."""
+    if outcome.first is None or outcome.first.ok:
+        return
+    logger.warning("Rule 9 (%s): first answer had %s; regenerated=%s; outcome=%s", path,
+                   outcome.first.counts(), outcome.regenerated,
+                   "fallback" if outcome.failed else "rescued")
 
 
 _MULTIPART_LABEL_PATTERN = re.compile(r"ph[aầ]n\s*(\d+)(?!\d)", re.IGNORECASE)
@@ -1082,13 +1163,7 @@ async def _finish_retrieval(question: str, settings: Settings, qdrant_client: Qd
 
     context_blocks: list[str] = []
     for chunk in legal_primary:
-        payload = chunk.payload
-        context_blocks.append(format_legal_context_block(
-            source_document=payload["source_document"], law_version=payload["law_version"],
-            dieu_number=payload["dieu_number"], dieu_title=payload["dieu_title"],
-            chunk_text=payload["chunk_text"],
-            repealed_clause_note=payload.get("repealed_clause_note") if payload.get("has_repealed_clause") else None,
-        ))
+        context_blocks.append(_legal_context_block(chunk.payload))
     for chunk in academic_chunks:
         payload = chunk.payload
         context_blocks.append(format_academic_context_block(
@@ -1125,6 +1200,34 @@ async def retrieve_context_for_subquestions(
     ))
 
 
+def _grounding_from_previous_answer(answer_text: str, citations: list[Citation]) -> guard.Grounding:
+    grounding = guard.Grounding().extend_text(answer_text)
+    for citation in citations:
+        document = guard.core_document_for_law_version(citation.law_version)
+        if document:
+            grounding.pairs.add((document, citation.dieu_number))
+        else:
+            grounding.other_numbers.add(citation.dieu_number)
+    return grounding
+
+
+def _previous_citations_cited(answer_text: str, citations: list[Citation]) -> list[Citation]:
+    """The previous turn's chips that the rewritten answer still cites, matched by pair (a core
+    code by its law, any other document by number among the previous chips)."""
+    payloads = [{"source_document": guard.core_document_for_law_version(c.law_version) or f"other:{c.law_version}",
+                 "dieu_number": c.dieu_number, "law_version": c.law_version} for c in citations]
+    cited = guard.cited_pairs(answer_text, payloads)
+    return [c for c, p in zip(citations, payloads) if (p["source_document"], p["dieu_number"]) in cited]
+
+
+def _scenario_text_for_rule9(scenario: str, key_points: list[str]) -> str:
+    return "\n".join([scenario, *key_points])
+
+
+def _grading_text_for_rule9(feedback: str, missing_points_display: list[str] | None) -> str:
+    return "\n".join([feedback, *(missing_points_display or [])])
+
+
 async def stream_answer_question(
     question: str, conversation_id: uuid.UUID, settings: Settings, qdrant_client: QdrantClient, result: RagAnswer,
     recent_turns: list[dict[str, str]] | None = None, intent: str = "legal_question",
@@ -1134,11 +1237,11 @@ async def stream_answer_question(
                           ChatStreamGradingEvent | ChatStreamSuggestedFollowupsEvent |
                           ChatStreamStatusEvent | ChatStreamDoneEvent]]:
     """Streaming counterpart of the old answer_question (Phase 4 Extension - see
-    requirements.md). Yields (event_name, payload) tuples in the order: answer_delta (one or
-    more) -> citations -> suggested_followups -> done - except for the two early-return cases
-    below (aggregate-structure and no-context-blocks), which have a deterministic, already-final
-    answer up front and so emit citations (always empty in both cases) before their single
-    answer_delta.
+    requirements.md). Yields (event_name, payload) tuples in the order: status (0..n) ->
+    answer_delta -> citations -> suggested_followups -> done. Since docs/rule9-stream (pha 2) a
+    legal answer arrives as ONE answer_delta, after rule 9 has run. The early-return cases
+    (aggregate-structure, no-context-blocks, the short-circuit intents) emit citations before
+    their single answer_delta.
 
     `result` is mutated in place with the final answer/citations/is_fallback/etc as a side
     effect, for the caller to log to chat_query_logs after the stream ends - kept OUT of the
@@ -1203,20 +1306,16 @@ async def stream_answer_question(
     `needs_anonymization`/`anonymized_names` (requirements.md muc C, only ever true alongside
     intent="legal_question" - query_understanding_service.rewrite_question already forces both to
     False/[] for every other intent) mean `question` here has already had every real name replaced
-    by an A/B/C label before it ever reached retrieval. Generation for this case is BUFFERED rather
-    than token-streamed to the client (unlike the normal legal_question path just below it) so the
-    complete answer can be leak-checked against `anonymized_names` (_answer_leaks_real_name) and
-    have ANONYMIZATION_DISCLAIMER appended in code - both BEFORE anything reaches the client -
-    trading true streaming latency for the "never repeat the real name" guarantee on this
-    intentionally rare path.
+    by an A/B/C label before it ever reached retrieval. Its answer is leak-checked against
+    `anonymized_names` (_answer_leaks_real_name), rule 9-checked like every other answer, and gets
+    ANONYMIZATION_DISCLAIMER appended in code - all BEFORE anything reaches the client.
 
-    RAG_SYSTEM_PROMPT rule 9 grounding audit (requirements.md): the same buffer-then-check trade-
-    off is applied, on top of `needs_anonymization`, to any question whose retrieval used
-    academic_reference (`buffer_for_rule9_risk` below) - measured via 20 repeated runs of a known
-    eval-suite question that a strengthened rule 9 prompt alone did NOT stop the model from citing
-    a Dieu number leaked from academic_reference text (20/20 violations, well past the >10-15%
-    threshold that was pre-agreed to require a code-level guard instead of a prompt-only fix). See
-    _rule9_ungrounded_dieu_numbers's docstring for the fail-closed vs log-only split.
+    Rule 9 (docs/rule9-stream/THIET-KE.md, pha 2): every branch that shows generated legal text -
+    single, multi-part, anonymised, summarize_previous, explain_simpler, request_scenario,
+    answer_evaluation - is buffered and checked by (văn bản, Điều) pair (rag_citation_guard). A
+    hard finding gets one regeneration (with the BLTTHS/BLHS Điều the corpus has added to the
+    context on the retrieval branches) and falls back if anything hard remains. History: a prompt
+    alone did not stop the model leaking Dieu numbers from academic_reference text (20/20 runs).
 
     `sub_questions` (requirements.md "Viec 3", only ever non-empty alongside intent="legal_question"
     with >=2 elements - query_understanding_service already enforces this) triggers the multi-part
@@ -1225,12 +1324,8 @@ async def stream_answer_question(
     - a Dieu that ranks #1 alone got crowded out to rank in the hundreds when embedded together
     with unrelated sub-questions), then build_multi_part_user_prompt labels each sub-question's
     own retrieved context as its own "PHAN" so RAG_MULTI_PART_ADDENDUM can instruct the model not
-    to borrow one PHAN's Dieu to answer another. Generation here is ALWAYS buffered (not token-
-    streamed), same trade-off as needs_anonymization/buffer_for_rule9_risk, so rule 9 grounding can
-    be checked against the UNION of every sub-question's own legal_primary BEFORE anything reaches
-    the client - a decided (not measured) trade-off for this branch specifically, since one PHAN
-    citing a Dieu retrieved only for another PHAN is exactly the kind of ungrounded citation rule 9
-    exists to catch, and this path is a small slice of total traffic. Falls through to the ordinary
+    to borrow one PHAN's Dieu to answer another. Rule 9 is checked against the UNION of every
+    sub-question's own legal_primary. Falls through to the ordinary
     single-question path when needs_anonymization is also true (see the inline comment there for
     why) or when sub_questions
     has fewer than 2 elements (nothing to split).
@@ -1273,57 +1368,43 @@ async def stream_answer_question(
         yield ("done", ChatStreamDoneEvent())
         return
 
-    if intent == "summarize_previous":
+    if intent in ("summarize_previous", "explain_simpler"):
+        is_summary = intent == "summarize_previous"
+        system_prompt = SUMMARIZE_SYSTEM_PROMPT if is_summary else EXPLAIN_SIMPLER_SYSTEM_PROMPT
+        rule9_numbers: list[str] | None = None
         if last_turn is None:
-            answer_text = NO_PREVIOUS_ANSWER_MESSAGE
+            answer_text = NO_PREVIOUS_ANSWER_MESSAGE if is_summary else NO_PREVIOUS_ANSWER_FOR_EXPLAIN_MESSAGE
             citations: list[Citation] = []
         else:
+            original_answer = last_turn["answer"]
+            previous_citations = [Citation(**c) for c in last_turn["citations"]]
+            user_prompt = (build_summarize_prompt if is_summary else build_explain_simpler_prompt)(
+                original_answer, question)
             try:
-                summary_response = await asyncio.to_thread(
-                    generate_answer, SUMMARIZE_SYSTEM_PROMPT,
-                    build_summarize_prompt(last_turn["answer"], question), settings
-                )
-                answer_text = summary_response.strip() or last_turn["answer"]
+                response = await asyncio.to_thread(generate_answer, system_prompt, user_prompt, settings)
+                answer_text = response.strip() or original_answer
             except Exception:
-                # A broken summarize call must never break the whole chat request - fall back to
-                # showing the original (unsummarized) answer rather than erroring out, same
-                # resilience pattern as query_understanding_service.rewrite_question's own fallback.
-                logger.exception("summarize_previous call failed - falling back to the original answer")
-                answer_text = last_turn["answer"]
-            citations = [Citation(**c) for c in last_turn["citations"]]
-        result.answer = answer_text
-        result.citations = citations
-        result.related_articles = []
-        result.suggested_followups = []
-        result.is_fallback = False
-        result.used_academic_reference = False
-        result.retrieved_chunks = []
-        yield ("citations", ChatStreamCitationsEvent(
-            citations=citations, related_articles=[], conversation_id=conversation_id, rewritten_question=question
-        ))
-        yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))
-        yield ("suggested_followups", ChatStreamSuggestedFollowupsEvent(suggested_followups=[]))
-        yield ("done", ChatStreamDoneEvent())
-        return
+                logger.exception("%s call failed - falling back to the original answer", intent)
+                answer_text = original_answer
+            if answer_text != original_answer:
+                # The rewrite may only cite what the original answer (already checked) cited.
+                grounding = _grounding_from_previous_answer(original_answer, previous_citations)
 
-    if intent == "explain_simpler":
-        if last_turn is None:
-            answer_text = NO_PREVIOUS_ANSWER_FOR_EXPLAIN_MESSAGE
-            citations = []
-        else:
-            try:
-                explain_response = await asyncio.to_thread(
-                    generate_answer, EXPLAIN_SIMPLER_SYSTEM_PROMPT,
-                    build_explain_simpler_prompt(last_turn["answer"], question), settings
-                )
-                answer_text = explain_response.strip() or last_turn["answer"]
-            except Exception:
-                # A broken explain_simpler call must never break the whole chat request - fall
-                # back to showing the original answer rather than erroring out, same resilience
-                # pattern as summarize_previous above.
-                logger.exception("explain_simpler call failed - falling back to the original answer")
-                answer_text = last_turn["answer"]
-            citations = [Citation(**c) for c in last_turn["citations"]]
+                async def regenerate(_extra: list[RetrievedChunk], addendum: str) -> str:
+                    return (await asyncio.to_thread(generate_answer, system_prompt + addendum, user_prompt,
+                                                    settings)).strip()
+
+                outcome = Rule9Outcome()
+                yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
+                async for event in _rule9_guard(answer_text, grounding, regenerate, settings, qdrant_client, outcome,
+                                                source=RULE9_SOURCE_PREVIOUS_ANSWER, supplement=False):
+                    yield event
+                _log_rule9_outcome(intent, outcome)
+                rule9_numbers = outcome.first_hard_dieu_numbers()
+                answer_text = original_answer if outcome.failed else outcome.answer
+                if outcome.failed:
+                    telemetry.set_answer_flags(guard_tripped=f"rule9_{intent}")
+            citations = _previous_citations_cited(answer_text, previous_citations)
         result.answer = answer_text
         result.citations = citations
         result.related_articles = []
@@ -1331,6 +1412,7 @@ async def stream_answer_question(
         result.is_fallback = False
         result.used_academic_reference = False
         result.retrieved_chunks = []
+        result.rule9_ungrounded_dieu_numbers = rule9_numbers
         yield ("citations", ChatStreamCitationsEvent(
             citations=citations, related_articles=[], conversation_id=conversation_id, rewritten_question=question
         ))
@@ -1341,21 +1423,47 @@ async def stream_answer_question(
 
     if intent == "request_scenario":
         scenario_key_points: list[str] | None = None
+        rule9_numbers = None
         if not recent_turns:
             answer_text = NO_SCENARIO_CONTEXT_MESSAGE
         else:
             try:
                 scenario_result = await asyncio.to_thread(generate_scenario, recent_turns, question, settings)
             except Exception:
-                # A broken scenario call must never break the whole chat request - same
-                # resilience pattern as summarize_previous above.
                 logger.exception("request_scenario call failed - falling back to no-context message")
                 scenario_result = None
             if scenario_result is None or not scenario_result.scenario:
                 answer_text = NO_SCENARIO_CONTEXT_MESSAGE
             else:
-                answer_text = scenario_result.scenario
-                scenario_key_points = scenario_result.key_points
+                # The key points are shown later too (answer_evaluation's missing points), so they
+                # are checked together with the scenario.
+                grounding = guard.Grounding()
+                for turn in recent_turns:
+                    grounding.extend_text(turn.get("answer") or "")
+                latest = {"result": scenario_result}
+
+                async def regenerate(_extra: list[RetrievedChunk], addendum: str) -> str:
+                    retry = await asyncio.to_thread(generate_scenario, recent_turns, question, settings, addendum)
+                    if not retry.scenario:
+                        return ""
+                    latest["result"] = retry
+                    return _scenario_text_for_rule9(retry.scenario, retry.key_points)
+
+                outcome = Rule9Outcome()
+                yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
+                async for event in _rule9_guard(
+                    _scenario_text_for_rule9(scenario_result.scenario, scenario_result.key_points), grounding,
+                    regenerate, settings, qdrant_client, outcome, source=RULE9_SOURCE_CONVERSATION, supplement=False,
+                ):
+                    yield event
+                _log_rule9_outcome(intent, outcome)
+                rule9_numbers = outcome.first_hard_dieu_numbers()
+                if outcome.failed:
+                    telemetry.set_answer_flags(guard_tripped="rule9_request_scenario")
+                    answer_text = NO_SCENARIO_CONTEXT_MESSAGE
+                else:
+                    answer_text = latest["result"].scenario
+                    scenario_key_points = latest["result"].key_points
         result.answer = answer_text
         result.citations = []
         result.related_articles = []
@@ -1364,6 +1472,7 @@ async def stream_answer_question(
         result.used_academic_reference = False
         result.retrieved_chunks = []
         result.scenario_key_points = scenario_key_points
+        result.rule9_ungrounded_dieu_numbers = rule9_numbers
         yield ("citations", ChatStreamCitationsEvent(
             citations=[], related_articles=[], conversation_id=conversation_id, rewritten_question=question
         ))
@@ -1373,19 +1482,14 @@ async def stream_answer_question(
         return
 
     if intent == "answer_evaluation":
-        # last_turn["scenario_key_points"] is trusted here - query_understanding_service already
-        # hard-downgraded this intent to legal_question if it were missing (see that module's
-        # rewrite_question). The `or []` defensive fallback below only matters if that invariant
-        # is ever violated (e.g. a future bug), never in the normal path.
         key_points: list[str] = (last_turn or {}).get("scenario_key_points") or []
         scenario_text: str = (last_turn or {}).get("answer") or ""
         grading = None
+        rule9_numbers = None
         if key_points and scenario_text:
             try:
                 grading = await asyncio.to_thread(grade_scenario_answer, scenario_text, key_points, question, settings)
             except Exception:
-                # A broken grading call must never break the whole chat request - same resilience
-                # pattern as summarize_previous/request_scenario above.
                 logger.exception("answer_evaluation call failed - falling back to no-context message")
         if grading is None:
             answer_text = NO_SCENARIO_TO_GRADE_MESSAGE
@@ -1393,10 +1497,38 @@ async def stream_answer_question(
             missing_points: list[str] = []
             missing_points_display: list[str] | None = None
         else:
-            answer_text = grading.feedback
-            matched_points = grading.matched
-            missing_points = grading.missing
-            missing_points_display = grading.missing_points_display
+            # What the grader writes itself (feedback, merged display sentences) may only cite what
+            # the scenario, its rubric and the conversation cite. The rubric points themselves are
+            # shown as they are.
+            grounding = guard.Grounding().extend_text(scenario_text).extend_text("\n".join(key_points))
+            for turn in recent_turns or []:
+                grounding.extend_text(turn.get("answer") or "")
+            latest = {"grading": grading}
+
+            async def regenerate(_extra: list[RetrievedChunk], addendum: str) -> str:
+                retry = await asyncio.to_thread(grade_scenario_answer, scenario_text, key_points, question,
+                                                settings, addendum)
+                latest["grading"] = retry
+                return _grading_text_for_rule9(retry.feedback, retry.missing_points_display)
+
+            outcome = Rule9Outcome()
+            async for event in _rule9_guard(
+                _grading_text_for_rule9(grading.feedback, grading.missing_points_display), grounding, regenerate,
+                settings, qdrant_client, outcome, source=RULE9_SOURCE_CONVERSATION, supplement=False,
+            ):
+                yield event
+            _log_rule9_outcome(intent, outcome)
+            rule9_numbers = outcome.first_hard_dieu_numbers()
+            graded = latest["grading"]
+            matched_points = graded.matched
+            missing_points = graded.missing
+            if outcome.failed:
+                telemetry.set_answer_flags(guard_tripped="rule9_answer_evaluation")
+                answer_text = RULE9_GRADING_FEEDBACK_FALLBACK
+                missing_points_display = None
+            else:
+                answer_text = graded.feedback
+                missing_points_display = graded.missing_points_display
         result.answer = answer_text
         result.citations = []
         result.related_articles = []
@@ -1405,6 +1537,7 @@ async def stream_answer_question(
         result.used_academic_reference = False
         result.retrieved_chunks = []
         result.scenario_key_points = None
+        result.rule9_ungrounded_dieu_numbers = rule9_numbers
         yield ("citations", ChatStreamCitationsEvent(
             citations=[], related_articles=[], conversation_id=conversation_id, rewritten_question=question
         ))
@@ -1460,17 +1593,8 @@ async def stream_answer_question(
         all_legal_primary = [chunk for r in retrieval_results for chunk in r.legal_primary]
         all_legal_related = [chunk for r in retrieval_results for chunk in r.legal_related]
 
-        # requirements.md RAG_SYSTEM_PROMPT rule 9 grounding audit, applied to the multi-part path:
-        # ALWAYS buffered (unlike the single-question path, where buffering is selective based on
-        # used_academic_reference) - a decided trade-off, not a measured one, since this branch is
-        # a small slice of total traffic and per-PHAN grounding is materially harder to get right
-        # (the model has 2-6x more Dieu numbers across PHAN in context, more surface for the same
-        # "borrow a Dieu that sounds relevant" failure mode rule 9 already guards against on the
-        # single-question path). Buffer first, guard against the UNION of every sub-question's OWN
-        # legal_primary (a PHAN citing a Dieu retrieved for a DIFFERENT PHAN is just as ungrounded
-        # for rule 9's purposes as citing an academic_reference-only Dieu - both are "not backed by
-        # the sub-question's own retrieval"), then send once, same fail-closed pattern as
-        # buffer_for_rule9_risk above.
+        # Buffered like every legal answer; rule 9 is checked against the UNION of every
+        # sub-question's own legal_primary, then the answer is sent once.
         yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
         answer_parts: list[str] = []
         with telemetry.stage("generation"):
@@ -1483,34 +1607,48 @@ async def stream_answer_question(
         answer_text = "".join(answer_parts)
         rule9_fail_closed = False
         rule9_ungrounded: list[str] = []
+        rule9_extra_chunks: list[RetrievedChunk] = []
         if answer_text and not _is_fallback_answer(answer_text):
-            rule9_ungrounded = _rule9_ungrounded_dieu_numbers(answer_text, all_legal_primary)
-            if rule9_ungrounded:
-                logger.warning(
-                    "RAG_SYSTEM_PROMPT rule 9 violation caught pre-send (multi-part path): answer "
-                    "cited Dieu %s not grounded in the union of any sub-question's own legal_primary "
-                    "- failing closed to the generic safe-answer fallback (question=%r)",
-                    rule9_ungrounded, question
+            # Grounded against the UNION of every sub-question's own legal_primary; a supplemented
+            # Điều is added to every PHAN's context for the one regeneration.
+            async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:
+                extra_blocks = [_legal_context_block(c.payload) for c in extra]
+                retry_prompt = build_multi_part_user_prompt(
+                    sub_questions, [r.context_blocks + extra_blocks for r in retrieval_results], recent_turns
                 )
+                return await _generate_buffered(
+                    system_prompt + addendum, retry_prompt, settings, model=generation_model,
+                    fallback_model=fallback_model, first_token_timeout=first_token_timeout
+                )
+
+            outcome = Rule9Outcome()
+            async for event in _rule9_guard(
+                answer_text, guard.grounding_from_payloads(_payloads(all_legal_primary)), regenerate,
+                settings, qdrant_client, outcome, source=RULE9_SOURCE_CONTEXT,
+            ):
+                yield event
+            _log_rule9_outcome("multipart", outcome)
+            rule9_ungrounded = outcome.first_hard_dieu_numbers()
+            if outcome.failed:
                 answer_text = RULE9_VIOLATION_FALLBACK_ANSWER
                 rule9_fail_closed = True
                 telemetry.set_answer_flags(guard_tripped="rule9_multipart")
+            else:
+                answer_text = outcome.answer
+                rule9_extra_chunks = outcome.extra_chunks
 
         # requirements.md "Viec 3" Buoc 3 completeness guard - only meaningful if rule 9 hasn't
         # already replaced answer_text wholesale (a replaced answer has no PHAN labels by design,
         # checking it would always report every PHAN missing). See _multipart_missing_parts's
-        # docstring for how this was discovered (fallback_model silently dropping the first N-2 of
-        # 5 PHAN despite each having correct, isolated context - a failure mode rule 9's grounding
-        # check was never designed to catch, since it only checks WHICH Dieu appear, not whether
-        # every PHAN was addressed).
+        # docstring. Runs on the final text, so a regenerated answer is checked too.
         multipart_missing_parts: list[int] = []
         if not rule9_fail_closed and answer_text and not _is_fallback_answer(answer_text):
             multipart_missing_parts = _multipart_missing_parts(answer_text, len(sub_questions))
             if multipart_missing_parts:
                 logger.warning(
-                    "Multi-part completeness guard caught pre-send: answer is missing PHAN %s of "
-                    "%d - failing closed to the generic safe-answer fallback (question=%r)",
-                    multipart_missing_parts, len(sub_questions), question
+                    "Multi-part completeness guard caught pre-send: answer is missing %d of %d PHAN - "
+                    "failing closed to the generic safe-answer fallback",
+                    len(multipart_missing_parts), len(sub_questions)
                 )
                 answer_text = RULE9_VIOLATION_FALLBACK_ANSWER
                 telemetry.set_answer_flags(guard_tripped="multipart_completeness")
@@ -1520,14 +1658,11 @@ async def stream_answer_question(
         # Whole-text substring check, same as the single-question path - a genuinely mixed
         # answer (some PHAN answered, one PHAN fell back) still reports is_fallback=True here,
         # but requirements.md "Viec 1"'s fix already means that no longer wipes citations for the
-        # PHAN that DID cite something real (see actually_cited_primary below) - exactly the
-        # scenario Viec 1 was built to support (see its docstring reference to muc C hoan bo). A
-        # rule 9 or completeness fail-closed replacement counts as a fallback too, same reasoning
-        # as the single-question path.
+        # PHAN that DID cite something real (see actually_cited_primary below). A rule 9 or
+        # completeness fail-closed replacement counts as a fallback too.
         is_fallback = rule9_fail_closed or completeness_fail_closed or _is_fallback_answer(answer_text)
 
-        cited_dieu_numbers = _extract_cited_dieu_numbers(answer_text)
-        actually_cited_primary = [c for c in all_legal_primary if c.payload["dieu_number"] in cited_dieu_numbers]
+        actually_cited_primary = _cited_chunks(answer_text, all_legal_primary + rule9_extra_chunks)
         citations = _build_citations(actually_cited_primary)
         related_articles = [] if is_fallback else _build_related_articles(all_legal_related)
 
@@ -1653,102 +1788,83 @@ async def stream_answer_question(
     fallback_model = settings.gemini_chat_model if is_long_question else None
     first_token_timeout = LONG_QUESTION_FIRST_TOKEN_TIMEOUT_SECONDS if is_long_question else None
 
-    # requirements.md RAG_SYSTEM_PROMPT rule 9 grounding audit: buffer generation (instead of
-    # token-streaming live) for questions whose retrieval used academic_reference - measured via
-    # 20 repeated runs of a real eval-suite question that a legal_primary chunks and an expanded
-    # rule 9 prompt did NOT stop the model from leaking a Dieu number that only appeared inside an
-    # academic_reference chunk's own text (20/20 violations even with legal_primary non-empty and
-    # substantial - "weak/no legal_primary" is NOT the actual risk signal, used_academic_reference
-    # is). Buffering here (same trade-off already accepted for needs_anonymization below) lets the
-    # fail-closed check run BEFORE anything reaches the client, on exactly the subset of questions
-    # that actually needs it - direct-citation/legal_text-only questions (the majority of traffic)
-    # keep true live token streaming, unaffected.
-    buffer_for_rule9_risk = retrieval.used_academic_reference and not needs_anonymization
-    # Recorded from the SAME expression that decides buffering, so the logged path cannot drift
-    # from the real one (requirements.md 2026-10-12: chat_query_logs.used_academic_reference is
-    # zeroed on fallback answers and so disagrees with the path actually taken).
-    telemetry.set_path(
-        "buffer_anonymization" if needs_anonymization
-        else "buffer" if buffer_for_rule9_risk
-        else "stream"
-    )
+    # docs/rule9-stream/THIET-KE.md (pha 2, decision Q2 2026-12-02): every legal answer is
+    # BUFFERED and checked before anything reaches the student. The old token-streamed path
+    # (taken only when no academic_reference passed threshold) logged rule 9 misses after the
+    # answer had already been shown; production measured 0 answers on it, so it was removed rather
+    # than guarded. Sentence-level streaming of checked text is noted as option E in that doc.
+    telemetry.set_path("buffer_anonymization" if needs_anonymization else "buffer")
+    yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
 
-    # Marker 2: retrieval and re-ranking are done and this request is known to be withholding its
-    # answer, so say what the wait is for. Gated on the real buffer decision, so the streamed path
-    # never sees it.
-    if buffer_for_rule9_risk or needs_anonymization:
-        yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
-
-    # requirements.md muc C: needs_anonymization buffers the whole answer instead of forwarding
-    # each token as it arrives (unlike the normal path) so the leak check + disclaimer below can
-    # run BEFORE anything reaches the client - see this function's docstring.
-    answer_parts: list[str] = []
-    with telemetry.stage("generation"):
-        async for text_chunk in stream_generate_answer(
-            system_prompt, user_prompt, settings, model=generation_model,
+    async def generate(system: str, prompt: str) -> str:
+        return await _generate_buffered(
+            system, prompt, settings, model=generation_model,
             fallback_model=fallback_model, first_token_timeout=first_token_timeout
-        ):
-            answer_parts.append(text_chunk)
-            if not (needs_anonymization or buffer_for_rule9_risk):
-                yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=text_chunk))
+        )
 
-    answer_text = "".join(answer_parts)
+    with telemetry.stage("generation"):
+        answer_text = await generate(system_prompt, user_prompt)
+
     leaked_real_name = False
     rule9_fail_closed = False
-    rule9_ungrounded_before_fail_closed: list[str] = []
+    # None = rule 9 did not run on this answer (it was a refusal or was replaced for another
+    # reason first); [] = it ran and the first answer was clean.
+    rule9_ungrounded: list[str] | None = None
+    rule9_extra_chunks: list[RetrievedChunk] = []
+    names = anonymized_names or []
 
-    if needs_anonymization:
-        if answer_text and not _is_fallback_answer(answer_text):
-            if _answer_leaks_real_name(answer_text, anonymized_names or []):
-                logger.warning(
-                    "Anonymized generation still named a real person from anonymized_names - "
-                    "failing closed to the generic safe-answer fallback"
-                )
-                answer_text = ANONYMIZATION_LEAK_FALLBACK_ANSWER
-                leaked_real_name = True
-                telemetry.set_answer_flags(guard_tripped="anonymization_leak")
-            else:
-                answer_text = f"{answer_text.rstrip()}\n\n{ANONYMIZATION_DISCLAIMER}"
-        yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))
-    elif buffer_for_rule9_risk:
-        if answer_text and not _is_fallback_answer(answer_text):
-            rule9_ungrounded_before_fail_closed = _rule9_ungrounded_dieu_numbers(answer_text, retrieval.legal_primary)
-            if rule9_ungrounded_before_fail_closed:
-                logger.warning(
-                    "RAG_SYSTEM_PROMPT rule 9 violation caught pre-send: answer cited Dieu %s not "
-                    "grounded in any retrieved legal_text chunk - failing closed to the generic "
-                    "safe-answer fallback (question=%r)", rule9_ungrounded_before_fail_closed, question
-                )
-                answer_text = RULE9_VIOLATION_FALLBACK_ANSWER
-                rule9_fail_closed = True
-                telemetry.set_answer_flags(guard_tripped="rule9")
-        yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))
+    if needs_anonymization and answer_text and not _is_fallback_answer(answer_text) \
+            and _answer_leaks_real_name(answer_text, names):
+        logger.warning(
+            "Anonymized generation still named a real person from anonymized_names - "
+            "failing closed to the generic safe-answer fallback"
+        )
+        answer_text = ANONYMIZATION_LEAK_FALLBACK_ANSWER
+        leaked_real_name = True
+        telemetry.set_answer_flags(guard_tripped="anonymization_leak")
+    elif answer_text and not _is_fallback_answer(answer_text):
+        n_legal = len(retrieval.legal_primary)
+
+        async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:
+            # Supplemented Điều join the legal blocks, ahead of the academic ones.
+            blocks = (retrieval.context_blocks[:n_legal] + [_legal_context_block(c.payload) for c in extra]
+                      + retrieval.context_blocks[n_legal:])
+            return await generate(system_prompt + addendum, build_user_prompt(question, blocks, recent_turns))
+
+        def no_leak(text: str) -> bool:
+            return not (needs_anonymization and _answer_leaks_real_name(text, names))
+
+        outcome = Rule9Outcome()
+        async for event in _rule9_guard(
+            answer_text, guard.grounding_from_payloads(_payloads(retrieval.legal_primary)), regenerate,
+            settings, qdrant_client, outcome, source=RULE9_SOURCE_CONTEXT, extra_check=no_leak,
+        ):
+            yield event
+        _log_rule9_outcome("anonymization" if needs_anonymization else "single", outcome)
+        rule9_ungrounded = outcome.first_hard_dieu_numbers()
+        if outcome.failed:
+            answer_text = RULE9_VIOLATION_FALLBACK_ANSWER
+            rule9_fail_closed = True
+            telemetry.set_answer_flags(guard_tripped="rule9")
+        else:
+            answer_text = outcome.answer
+            rule9_extra_chunks = outcome.extra_chunks
+        if needs_anonymization and not rule9_fail_closed:
+            answer_text = f"{answer_text.rstrip()}\n\n{ANONYMIZATION_DISCLAIMER}"
+
+    yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))
     # Same trust-the-model's-own-refusal reasoning as the old answer_question: the retrieval
     # threshold is intentionally lenient (see LEGAL_SCORE_THRESHOLD), so weakly-related chunks
     # sometimes get passed as context even though none of them actually answer the question -
-    # when the model refuses anyway, clear citations/related_articles so the final logged/served
-    # answer never shows "sources" for a response that admits it found nothing relevant. A leaked-
-    # name safety fallback (leaked_real_name) or a rule 9 fail-closed replacement counts as a
-    # fallback too, for the same reason, even though their wording doesn't match
-    # _is_fallback_answer's usual "not found" phrase.
+    # when the model refuses anyway, clear related_articles so the final logged/served answer
+    # never shows "sources" for a response that admits it found nothing relevant. A leaked-name
+    # safety fallback or a rule 9 fail-closed replacement counts as a fallback too.
     is_fallback = leaked_real_name or rule9_fail_closed or _is_fallback_answer(answer_text)
 
-    # Restrict citations to the legal_primary chunks the model actually cited (per the system
-    # prompt's rule 2, a legal_text citation always names its Dieu as "Theo Dieu [so]...") rather
-    # than every chunk that merely passed retrieval threshold - see the module-level docstring's
-    # "BUG PHAT HIEN SAU" reference for why a high-scoring legal_primary chunk isn't necessarily
-    # one the model actually used.
-    cited_dieu_numbers = _extract_cited_dieu_numbers(answer_text)
-    actually_cited_primary = [c for c in retrieval.legal_primary if c.payload["dieu_number"] in cited_dieu_numbers]
-    # citations is intentionally NOT gated on is_fallback (unlike related_articles below) -
-    # requirements.md muc B investigation: a compound multi-part answer (several sub-questions in
-    # one message) can correctly cite a Dieu for one part while ANOTHER part refuses with the
-    # fallback phrase - _is_fallback_answer's whole-text substring check can't tell those apart,
-    # so gating citations on it wiped out a legitimately-cited Dieu (e.g. Dieu 174) just because a
-    # different part of the same answer happened to also contain "khong tim thay noi dung lien
-    # quan". actually_cited_primary is already extraction-based (only Dieu the model's own text
-    # names via "Theo Dieu [so]...") so a genuine single-topic refusal naturally yields an empty
-    # list here anyway - this only changes behavior for the compound-answer case it's meant to fix.
+    # Chips: the legal chunks (retrieved or supplemented) the final answer cites, by (văn bản,
+    # Điều) pair. Intentionally NOT gated on is_fallback (requirements.md muc B: a compound answer
+    # can cite a Dieu for one part while another part refuses with the fallback phrase).
+    actually_cited_primary = _cited_chunks(answer_text, retrieval.legal_primary + rule9_extra_chunks)
     citations = _build_citations(actually_cited_primary)
     related_articles = [] if is_fallback else _build_related_articles(retrieval.legal_related)
 
@@ -1763,26 +1879,6 @@ async def stream_answer_question(
         suggested_followups = _build_suggested_followups(
             qdrant_client, settings.qdrant_collection, actually_cited_primary[0], cited_keys
         )
-
-    # requirements.md RAG_SYSTEM_PROMPT rule 9 grounding audit: reuse the pre-fail-closed result
-    # for the buffered path (the answer text has already been replaced by the time we'd re-check
-    # it here, so re-running the check would always find nothing) - needs_anonymization's path
-    # never generates a legal_text-cited answer worth checking (question is about an anonymized
-    # scenario, not a Dieu lookup), and the plain-streamed path is checked fresh here since it was
-    # never buffered/checked before reaching the client (log-only monitoring, not a guard - see
-    # _rule9_ungrounded_dieu_numbers's docstring).
-    if buffer_for_rule9_risk:
-        rule9_ungrounded = rule9_ungrounded_before_fail_closed
-    elif needs_anonymization:
-        rule9_ungrounded = []
-    else:
-        rule9_ungrounded = _rule9_ungrounded_dieu_numbers(answer_text, retrieval.legal_primary) if not is_fallback else []
-        if rule9_ungrounded:
-            logger.warning(
-                "RAG_SYSTEM_PROMPT rule 9 violation detected post-stream (already sent to client): "
-                "answer cited Dieu %s not grounded in any retrieved legal_text chunk "
-                "(question=%r)", rule9_ungrounded, question
-            )
 
     result.answer = answer_text
     result.citations = citations

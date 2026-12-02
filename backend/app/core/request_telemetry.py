@@ -79,6 +79,10 @@ class RequestTelemetry:
     time_to_first_token: float | None = None
     is_fallback_answer: bool | None = None
     guard_tripped: str | None = None
+    # Rule 9 summary (rag_service._rule9_guard): kinds found on the first and final check, how many
+    # Điều were supplemented, whether the answer was regenerated, and the outcome ("clean",
+    # "rescued", "fallback"). Counts and codes only. None when no rule 9 check ran on this request.
+    rule9: dict[str, Any] | None = None
     # True when the conversation's earlier turns could not be read and the answer was generated
     # without them. None (omitted from the log line) in the normal case.
     context_unavailable: bool | None = None
@@ -181,6 +185,11 @@ def set_answer_flags(is_fallback: bool | None = None, guard_tripped: str | None 
         telemetry.guard_tripped = guard_tripped
 
 
+def set_rule9(summary: dict[str, Any]) -> None:
+    if (telemetry := _current.get()) is not None:
+        telemetry.rule9 = summary
+
+
 def mark_context_unavailable() -> None:
     if (telemetry := _current.get()) is not None:
         telemetry.context_unavailable = True
@@ -218,6 +227,7 @@ def finish_request(outcome: str, error: BaseException | None = None) -> None:
         "fallback_reasons": telemetry.fallback_reasons or None,
         "is_fallback_answer": telemetry.is_fallback_answer,
         "guard_tripped": telemetry.guard_tripped,
+        "rule9": telemetry.rule9,
         "context_unavailable": telemetry.context_unavailable,
         "history_saved": telemetry.history_saved,
         "stages": telemetry.stage_seconds or None,

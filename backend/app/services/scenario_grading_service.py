@@ -13,8 +13,10 @@ from app.services.rubric_grading_service import PositionalGradingResult, parse_p
 
 
 def grade_scenario_answer(
-    scenario: str, key_points: list[str], user_answer: str, settings: Settings
+    scenario: str, key_points: list[str], user_answer: str, settings: Settings, system_addendum: str = ""
 ) -> PositionalGradingResult:
+    """`system_addendum`: the rule 9 retry instruction on the one regeneration (rag_service)."""
     user_prompt = build_grading_prompt(scenario, key_points, user_answer)
-    response_text = generate_answer(SCENARIO_GRADING_SYSTEM_PROMPT, user_prompt, settings, response_json=True)
+    response_text = generate_answer(SCENARIO_GRADING_SYSTEM_PROMPT + system_addendum, user_prompt, settings,
+                                    response_json=True)
     return parse_positional_grading_response(response_text, key_points)

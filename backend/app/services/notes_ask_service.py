@@ -6,16 +6,15 @@ to treat it (see RAG_USER_PASSAGE_ADDENDUM's comment), with the same layers:
 
 1. Retrieval runs on the question PLUS the passage, so legal_primary holds the Dieu the passage is
    actually about - which is what a contradiction has to be checked against.
-2. Every "Dieu N" in the passage whose N is not in rule 9's allowed list for that legal_primary is
-   masked BEFORE the prompt (rag_service._mask_unverified_dieu_numbers): the model cannot echo a
-   made-up number it never saw.
+2. Every citation in the passage that is not grounded by (văn bản, Điều) pair in that
+   legal_primary is masked BEFORE the prompt (rag_citation_guard.mask_unverified_citations): the
+   model cannot echo a made-up citation it never saw.
 3. The passage sits in a delimited block that the addendum declares to be data, never instructions
    (prompt injection), and the question comes last, outside it.
 4. Generation is ALWAYS buffered - nothing reaches the client until two fail-closed guards pass:
-   rule 9 (every Dieu the answer names must be grounded in legal_primary) and passage echo (the
-   answer must not copy a long verbatim run of the passage). Unlike Chat, there is no streamed
-   path here: Chat buffers only when academic_reference was used, but on this path every request
-   carries extra unreviewed text, and the echo guard can only be enforced on a complete answer.
+   rule 9 (every Điều the answer names must be grounded by pair; a BLTTHS/BLHS Điều the corpus has
+   is added to the context and the answer regenerated once, as in Chat - docs/rule9-stream) and
+   passage echo (the answer must not copy a long verbatim run of the passage).
 
 The passage is never stored and never logged - only its length (request telemetry). The turn is
 stored in chat_query_logs with source='notes' (question as typed, the answer, citations), never the
@@ -49,22 +48,27 @@ from app.prompts.rag_prompts import (
     build_system_prompt,
     format_passage_block,
 )
-from app.services.gemini_client import stream_generate_answer
+from app.services import rag_citation_guard as guard
 from app.services.rag_service import (
     FALLBACK_ANSWER,
     LONG_QUESTION_CHAR_THRESHOLD,
     LONG_QUESTION_FIRST_TOKEN_TIMEOUT_SECONDS,
+    RULE9_SOURCE_CONTEXT,
     STATUS_CROSS_CHECKING,
     STATUS_RETRIEVING,
     UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER,
     RagAnswer,
+    RetrievedChunk,
+    Rule9Outcome,
     _build_citations,
     _build_related_articles,
-    _extract_cited_dieu_numbers,
+    _cited_chunks,
+    _generate_buffered,
     _is_fallback_answer,
-    _mask_unverified_dieu_numbers,
-    _rule9_allowed_dieu_numbers,
-    _rule9_ungrounded_dieu_numbers,
+    _legal_context_block,
+    _log_rule9_outcome,
+    _payloads,
+    _rule9_guard,
     retrieve_context,
 )
 
@@ -144,13 +148,13 @@ async def stream_answer_about_passage(
         yield ("done", ChatStreamDoneEvent())
         return
 
-    allowed = _rule9_allowed_dieu_numbers(retrieval.legal_primary)
-    masked_passage = _mask_unverified_dieu_numbers(passage, allowed)
-    telemetry.set_passage_masked_dieu(masked_passage.count(UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER))
+    grounding = guard.grounding_from_payloads(_payloads(retrieval.legal_primary))
+    masked_passage, masked_count = guard.mask_unverified_citations(
+        passage, grounding, UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER)
+    telemetry.set_passage_masked_dieu(masked_count)
+    passage_block = format_passage_block(masked_passage)
 
-    user_prompt = build_passage_user_prompt(
-        question, retrieval.context_blocks, format_passage_block(masked_passage), recent_turns
-    )
+    user_prompt = build_passage_user_prompt(question, retrieval.context_blocks, passage_block, recent_turns)
     # Long = the QUESTION is long, not question + passage: a 3000-character passage would otherwise
     # route every request to the slower complex model and its step-by-step addendum, which exist
     # for multi-actor tình huống questions.
@@ -161,27 +165,41 @@ async def stream_answer_about_passage(
     first_token_timeout = LONG_QUESTION_FIRST_TOKEN_TIMEOUT_SECONDS if is_long_question else None
 
     yield ("status", ChatStreamStatusEvent(message=STATUS_CROSS_CHECKING))
-    answer_parts: list[str] = []
+    async def generate(system: str, prompt: str) -> str:
+        return await _generate_buffered(
+            system, prompt, settings, model=generation_model, fallback_model=fallback_model,
+            first_token_timeout=first_token_timeout, thinking_level=NOTES_THINKING_LEVEL,
+        )
+
     with telemetry.stage("generation"):
-        async for text_chunk in stream_generate_answer(
-            system_prompt, user_prompt, settings, model=generation_model,
-            fallback_model=fallback_model, first_token_timeout=first_token_timeout,
-            thinking_level=NOTES_THINKING_LEVEL,
-        ):
-            answer_parts.append(text_chunk)
-    answer_text = "".join(answer_parts)
+        answer_text = await generate(system_prompt, user_prompt)
 
     guard_fail_closed = False
     rule9_ungrounded: list[str] = []
+    extra_chunks: list[RetrievedChunk] = []
     if answer_text and not _is_fallback_answer(answer_text):
-        rule9_ungrounded = _rule9_ungrounded_dieu_numbers(answer_text, retrieval.legal_primary)
-        if rule9_ungrounded:
-            logger.warning("Notes ask: rule 9 violation caught pre-send - answer cited Dieu %s not "
-                           "grounded in legal_primary; failing closed", rule9_ungrounded)
+        n_legal = len(retrieval.legal_primary)
+
+        async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:
+            blocks = (retrieval.context_blocks[:n_legal] + [_legal_context_block(c.payload) for c in extra]
+                      + retrieval.context_blocks[n_legal:])
+            return await generate(system_prompt + addendum,
+                                  build_passage_user_prompt(question, blocks, passage_block, recent_turns))
+
+        outcome = Rule9Outcome()
+        async for event in _rule9_guard(answer_text, grounding, regenerate, settings, qdrant_client, outcome,
+                                        source=RULE9_SOURCE_CONTEXT):
+            yield event
+        _log_rule9_outcome("notes", outcome)
+        rule9_ungrounded = outcome.first_hard_dieu_numbers()
+        if outcome.failed:
             answer_text = RULE9_VIOLATION_FALLBACK_ANSWER
             guard_fail_closed = True
             telemetry.set_answer_flags(guard_tripped="rule9_notes")
-        elif answer_echoes_passage(answer_text, masked_passage):
+        else:
+            answer_text = outcome.answer
+            extra_chunks = outcome.extra_chunks
+        if not guard_fail_closed and answer_echoes_passage(answer_text, masked_passage):
             logger.warning("Notes ask: answer copied >= %d characters of the passage verbatim; "
                            "failing closed", PASSAGE_ECHO_LIMIT_CHARS)
             answer_text = PASSAGE_ECHO_FALLBACK_ANSWER
@@ -189,9 +207,7 @@ async def stream_answer_about_passage(
             telemetry.set_answer_flags(guard_tripped="passage_echo")
 
     is_fallback = guard_fail_closed or _is_fallback_answer(answer_text)
-    cited_dieu_numbers = _extract_cited_dieu_numbers(answer_text)
-    actually_cited_primary = [c for c in retrieval.legal_primary if c.payload["dieu_number"] in cited_dieu_numbers]
-    citations = _build_citations(actually_cited_primary)
+    citations = _build_citations(_cited_chunks(answer_text, retrieval.legal_primary + extra_chunks))
     related_articles = [] if is_fallback else _build_related_articles(retrieval.legal_related)
 
     yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))

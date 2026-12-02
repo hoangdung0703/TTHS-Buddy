@@ -49,10 +49,12 @@ def _parse_scenario_response(response_text: str) -> ScenarioResult:
     return ScenarioResult(scenario=scenario, key_points=key_points)
 
 
-def generate_scenario(recent_turns: list[dict[str, str]], question: str, settings: Settings) -> ScenarioResult:
+def generate_scenario(recent_turns: list[dict[str, str]], question: str, settings: Settings,
+                      system_addendum: str = "") -> ScenarioResult:
+    """`system_addendum`: the rule 9 retry instruction on the one regeneration (rag_service)."""
     user_prompt = build_scenario_prompt(recent_turns, question)
     response_text = generate_answer(
-        SCENARIO_SYSTEM_PROMPT, user_prompt, settings,
+        SCENARIO_SYSTEM_PROMPT + system_addendum, user_prompt, settings,
         response_json=True, response_schema=SCENARIO_RESPONSE_SCHEMA
     )
     return _parse_scenario_response(response_text)
