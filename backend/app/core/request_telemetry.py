@@ -208,8 +208,8 @@ def set_history_saved(saved: bool) -> None:
 def finish_request(outcome: str, error: BaseException | None = None) -> None:
     """Emits the END line. `outcome` is "ok", "cancelled" (the client went away), or "error".
 
-    Only the exception TYPE and a truncated message are logged - an exception string can quote the
-    payload that caused it, which on this path could include the student's question."""
+    Only the exception TYPE is logged - an exception string can quote the payload that caused it,
+    which on this path could include the student's question (docs/rule9-stream/THIET-KE.md, Q6)."""
     telemetry = _current.get()
     if telemetry is None:
         return
@@ -237,6 +237,5 @@ def finish_request(outcome: str, error: BaseException | None = None) -> None:
     }
     if error is not None:
         payload["error_type"] = type(error).__name__
-        payload["error"] = str(error)[:200]
     logger.info("%s %s", END_EVENT, json.dumps(
         {k: v for k, v in payload.items() if v is not None}, ensure_ascii=False))

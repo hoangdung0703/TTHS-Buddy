@@ -1,5 +1,7 @@
 import logging
 import re
+import sys
+import traceback
 
 DEFAULT_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 
@@ -130,3 +132,14 @@ def configure_logging(environment: str) -> None:
 
 def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
+
+
+def log_exception_without_message(logger: logging.Logger, message: str, *args: object) -> None:
+    """Like logger.exception, but with the exception TYPE and stack frames only - never its
+    message. For catch-all handlers on routes that carry student text (question, passage, trial
+    speech): an exception message can quote the payload that caused it, and logs must never hold
+    a student's text (docs/rule9-stream/THIET-KE.md, Q6). Call from inside an except block."""
+    error_type, _, tb = sys.exc_info()
+    frames = "".join(traceback.format_tb(tb)) if tb else ""
+    name = error_type.__name__ if error_type else "unknown"
+    logger.error(message + " [%s]\nTraceback (message omitted):\n%s", *args, name, frames.rstrip())

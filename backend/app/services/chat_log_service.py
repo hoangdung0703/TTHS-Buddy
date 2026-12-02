@@ -13,7 +13,7 @@ from postgrest.exceptions import APIError
 from supabase import Client
 
 from app.core.data_access import DataUnavailable, execute_with_retry
-from app.core.logging import get_logger
+from app.core.logging import get_logger, log_exception_without_message
 from app.services.rag_service import RagAnswer, RetrievedChunk
 
 logger = get_logger(__name__)
@@ -321,7 +321,7 @@ def log_chat_query(supabase_client: Client, user_id: str, conversation_id: uuid.
     except Exception as error:
         if not _is_missing_source_column(error):
             # A logging failure must never turn a successful answer into an error for the student.
-            logger.exception("Failed to log chat query to Postgres (user_id=%s)", user_id)
+            log_exception_without_message(logger, "Failed to log chat query to Postgres (user_id=%s)", user_id)
             return False
         if source != SOURCE_CHAT:
             logger.warning("Not storing a %s turn: chat_query_logs.source does not exist yet "
@@ -333,6 +333,6 @@ def log_chat_query(supabase_client: Client, user_id: str, conversation_id: uuid.
         try:
             supabase_client.table(CHAT_QUERY_LOGS_TABLE).insert(row).execute()
         except Exception:
-            logger.exception("Failed to log chat query to Postgres (user_id=%s)", user_id)
+            log_exception_without_message(logger, "Failed to log chat query to Postgres (user_id=%s)", user_id)
             return False
     return True

@@ -186,10 +186,11 @@ def rewrite_question(
     elif _looks_like_malformed_rewrite(question, rewritten):
         # Layer 2 safety net (requirements.md muc E, buoc 4) - independent of layer 1, catches the
         # same failure mode if it slips through with intent still reported as legal_question.
+        # Lengths only - never the text of either (docs/rule9-stream/THIET-KE.md, Q6).
         logger.warning(
             "rewritten_question looked malformed (meta-commentary or abnormal length) despite "
-            "intent=legal_question - falling back to the original question. original=%r rewritten=%r",
-            question, rewritten
+            "intent=legal_question - falling back to the original question (original_chars=%d, "
+            "rewritten_chars=%d)", len(question), len(rewritten)
         )
         rewritten = question
         # rewritten reverted to the STUDENT'S ORIGINAL wording, which still contains the real

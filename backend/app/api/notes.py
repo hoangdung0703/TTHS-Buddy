@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from app.api.chat import _sse_format
 from app.core.config import Settings, get_settings
 from app.core.data_access import DataUnavailable
-from app.core.logging import get_logger
+from app.core.logging import get_logger, log_exception_without_message
 from app.core.rate_limit import DEFAULT_RATE_LIMIT, LLM_ROUTE_RATE_LIMIT, limiter
 from app.core.request_telemetry import finish_request, mark_context_unavailable, set_history_saved, start_request
 from app.core.security import require_supabase_user
@@ -133,10 +133,9 @@ async def ask_about_passage(
             outcome = "cancelled"
             raise
         except BaseException as error:  # noqa: BLE001 - same reasoning as api/chat.py's query_chat
-            # The exception's message is not logged here beyond request_telemetry's truncated
-            # copy, and nothing in this path puts the passage into an exception message.
-            logger.exception("Notes ask request failed after the response started (conversation_id=%s)",
-                             conversation_id)
+            # Type and frames only: the exception's message could quote the passage.
+            log_exception_without_message(
+                logger, "Notes ask request failed after the response started (conversation_id=%s)", conversation_id)
             outcome, failure = "error", error
             yield _sse_format("error", ChatStreamErrorEvent(
                 message="Xin lỗi, đã có lỗi xảy ra khi xử lý câu hỏi. Bạn vui lòng thử lại."

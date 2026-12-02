@@ -27,7 +27,7 @@ from app.api.chat import _sse_format
 from app.core import request_telemetry as telemetry
 from app.core.config import Settings, get_settings
 from app.core.data_access import DataUnavailable
-from app.core.logging import get_logger
+from app.core.logging import get_logger, log_exception_without_message
 from app.core.rate_limit import DEFAULT_RATE_LIMIT, LLM_ROUTE_RATE_LIMIT, limiter
 from app.core.security import require_supabase_user, verified_user_or_none
 from app.models.auth import AuthUser
@@ -311,7 +311,7 @@ async def run_ai_stream(repo: TrialRepository, user_id: str, session_id: str, ct
         outcome = "cancelled"
         raise
     except BaseException as error:  # noqa: BLE001 - same reasoning as api/chat.py's query_chat
-        logger.exception("Trial stream failed after the response started")
+        log_exception_without_message(logger, "Trial stream failed after the response started")
         outcome, failure = "error", error
         yield _sse_format("error", ChatStreamErrorEvent(message=TURN_FAILED_TEXT))
     finally:
@@ -445,7 +445,7 @@ async def create_trial(body: TrialCreateRequest, request: Request,
             outcome = "cancelled"
             raise
         except BaseException as error:  # noqa: BLE001
-            logger.exception("Trial creation failed after the response started")
+            log_exception_without_message(logger, "Trial creation failed after the response started")
             outcome, failure = "error", error
             yield _sse_format("error", ChatStreamErrorEvent(message=CREATE_FAILED_TEXT))
         finally:

@@ -73,9 +73,8 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
-        from app.core.logging import get_logger
+        from app.core.logging import get_logger, log_exception_without_message
 
-        logger = get_logger(__name__)
-        logger.exception("Unhandled server error")
+        log_exception_without_message(get_logger(__name__), "Unhandled server error")
         payload = ErrorResponse(error={"code": "internal_server_error", "message": "Internal server error"})
         return JSONResponse(status_code=500, content=payload.model_dump())

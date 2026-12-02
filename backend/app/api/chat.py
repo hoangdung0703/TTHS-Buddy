@@ -7,7 +7,7 @@ from fastapi.responses import StreamingResponse
 
 from app.core.config import Settings, get_settings
 from app.core.data_access import DataUnavailable
-from app.core.logging import get_logger
+from app.core.logging import get_logger, log_exception_without_message
 from app.core.rate_limit import DEFAULT_RATE_LIMIT, LLM_ROUTE_RATE_LIMIT, limiter
 from app.core.request_telemetry import (
     finish_request,
@@ -286,8 +286,8 @@ async def query_chat(
             # exception propagate would cut the connection and be indistinguishable from a network
             # drop. The telemetry line carries the real exception for diagnosis; the client gets a
             # fixed sentence that cannot leak an exception string (which may quote the question).
-            logger.exception("Chat request failed after the response started (conversation_id=%s)",
-                              conversation_id)
+            log_exception_without_message(
+                logger, "Chat request failed after the response started (conversation_id=%s)", conversation_id)
             outcome, failure = "error", error
             yield _sse_format("error", ChatStreamErrorEvent(
                 message="Xin lỗi, đã có lỗi xảy ra khi xử lý câu hỏi. Bạn vui lòng thử lại."
