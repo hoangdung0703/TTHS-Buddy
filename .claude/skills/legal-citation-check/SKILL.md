@@ -29,6 +29,7 @@ description: Dùng khi viết, sửa hoặc kiểm bất kỳ nội dung nào c�
 - Mơ hồ, corpus không đủ, hay mô hình dữ liệu không phân biệt được trường hợp: **cảnh báo mềm**, không chặn.
 - Lý do: đã từng có guard chặn oan quyết định hợp pháp (Điều 54 khoản 3 BLHS; khoản khác cùng Điều theo Điều 298 khoản 2 BLTTHS; phạt tiền bổ sung theo Điều 32 BLHS).
 - Mỗi luật kiểm mang mã, mức (cứng/mềm) và căn cứ (Điều, khoản, câu trích).
+- Kiểm trích dẫn (Rule 9) theo **cặp (văn bản, Điều)**, không theo số: cùng một số Điều có ở nhiều văn bản (Điều 13 BLTTHS, Điều 13 BLHS, Điều 13 Luật Tổ chức TAND). Bộ tách trích dẫn dùng chung là `trial_rule9.extract_citations` (Phiên tòa) và `rag_citation_guard.py` (Chat, Vở ghi); sửa bộ tách thì chạy test của cả hai.
 - Luật kiểm pháp lý về hình phạt dùng chung một module cho nghị án AI và form Chủ tọa (`backend/app/services/trial_sentencing_rules.py`). Không tạo bản sao luật ở chỗ khác.
 - Có bảng ca kiểm offline (hợp lệ và trái luật, mỗi ca có kết quả mong đợi và căn cứ). Thêm ca cho cả hai chiều khi sửa một luật.
 - Nên có test tự động xác nhận các câu trích căn cứ thật sự có trong `chunks.json`.

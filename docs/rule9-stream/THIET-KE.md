@@ -1,6 +1,9 @@
-# Rule 9 cho câu trả lời gửi dần: đo và thiết kế (pha 1)
+# Rule 9 cho câu trả lời gửi dần: đo, thiết kế (pha 1) và triển khai (pha 2)
 
-Ngày: 2026-12-02. Nhánh: `rule9-stream-design` (từ `origin/main` 3ff79d3). Pha này không đổi code ứng dụng.
+Ngày: 2026-12-02. Nhánh: `rule9-stream-design` (từ `origin/main` 3ff79d3).
+
+**Trạng thái:** pha 1 (Mục 1-5) là đo và thiết kế, không đổi code. Pha 2 đã triển khai phương án D
+với các quyết định của người dùng; xem Mục 6. Mục 6 ghi đè Mục 1-5 khi mâu thuẫn. Chưa merge, chưa deploy.
 
 Mục tiêu: không câu trả lời nào dẫn sai điều luật đến tay người học mà không bị chặn hoặc đánh dấu rõ.
 
@@ -236,9 +239,89 @@ Test (unittest, không mạng, LLM giả):
 5. `request_scenario`/`answer_evaluation`: chỉ log mềm, hay chặn (thay bằng câu cố định) khi có "Điều N"?
 6. Có cho sửa luôn việc bỏ `question=%r` khỏi log Rule 9 trong pha 2 không (ngoài phạm vi Rule 9 nhưng cùng chỗ)?
 
+## 6. Pha 2: triển khai (2026-12-02)
+
+### 6.1 Quyết định của người dùng (ghi đè Mục 4-5 khi khác)
+
+- **Q1** Đồng ý: "truy xuất" gồm cả tra bổ sung chính xác theo cặp (văn bản, Điều) từ corpus (0 lời gọi), rồi sinh lại 1 lần, kiểm lại; vẫn vi phạm mới thay bằng câu fallback. Điều tra bổ sung hiện thành chip như Điều truy xuất. Chỉ tra bổ sung Điều có thật trong corpus; Điều không tồn tại tính là vi phạm.
+- **Q2** Bỏ hẳn đường gửi dần cho câu hỏi luật của Chat. Phương án E (gửi theo câu cho câu đã kiểm) để làm sau, nếu độ trễ trở thành ưu tiên.
+- **Q3** Chấp nhận +1 lời gọi sinh lại.
+- **Q4** Văn bản ngoài BLTTHS/BLHS chỉ kiểm mềm (ghi log), nhưng chip luôn khớp đúng cặp.
+- **Q5** Mọi nhánh hiện Điều luật cho người học được kiểm giống luồng chính: ẩn danh, `summarize_previous`, `explain_simpler`, `request_scenario`, `answer_evaluation`, Vở ghi. Nhánh ẩn danh ghi đúng là đã kiểm hay chưa.
+- **Q6** Không log nội dung câu hỏi, câu trả lời, đoạn ghi chép, lời trong phiên tòa; có test chặn tái phát.
+
+### 6.2 Những gì đã làm
+
+| Phần | Thay đổi |
+|---|---|
+| `app/services/rag_citation_guard.py` (mới) | Kiểm theo cặp, dùng bộ tách `trial_rule9.extract_citations`. Grounding = chunk `legal_text` đã đưa cho mô hình + cặp chúng dẫn chiếu chéo (giữ tên văn bản nêu trong chunk, "Bộ luật này" = chính văn bản đó). Phát hiện cứng: `supplementable`, `supplementable_same_number`, `not_in_corpus`, `wrong_law`, `unknown_bare`. Mềm: `other_law_ungrounded`, `ambiguous_law`. Chip theo cặp (`cited_pairs`), che đoạn ghi chép theo cặp (`mask_unverified_citations`). |
+| `rag_service.py` | Mọi câu trả lời luật giữ lại và kiểm trước khi gửi (một `answer_delta`). `_rule9_guard`: kiểm → tra chính xác các cặp BLTTHS/BLHS ngoài grounding (tối đa 8 lần tra, bổ sung tối đa 4 Điều) → status `Đang kiểm lại trích dẫn...` → sinh lại 1 lần với phụ lục prompt (`build_rule9_retry_addendum`) → kiểm lại → fallback. Áp cho đơn câu, nhiều phần (bổ sung vào mọi PHẦN), ẩn danh (kiểm lộ tên cả ở lượt sinh lại), `summarize_previous`/`explain_simpler` (nguồn = câu trả lời gốc; không bổ sung; fallback = câu trả lời gốc), `request_scenario` (kiểm tình huống + key points; fallback = câu xin chủ đề), `answer_evaluation` (kiểm nhận xét + câu hiển thị điểm thiếu; fallback = câu nhận xét cố định, vẫn giữ ý đạt/thiếu). |
+| `notes_ask_service.py` | Cùng luồng; che đoạn ghi chép theo cặp. |
+| Telemetry | Trường `rule9` trên dòng END: loại phát hiện lần đầu/cuối, số Điều bổ sung, có sinh lại không, kết quả (`clean`/`rescued`/`fallback`). Dòng END không còn thông điệp exception. |
+| `chat_query_logs.rule9_ungrounded_dieu_numbers` | Giữ kiểu (danh sách số Điều), không cần migration. Nghĩa mới: phát hiện cứng của **lượt sinh đầu**. Khác rỗng + `is_fallback=false` = được cứu bởi sinh lại; khác rỗng + `is_fallback=true` = fallback; `[]` = đã kiểm, sạch; `null` = không kiểm (không có nội dung luật, hoặc đã bị thay vì lý do khác trước đó). |
+| Log (Q6) | Bỏ `question=%r` ở 4 dòng cảnh báo Rule 9/đủ phần của rag_service và dòng `original=%r rewritten=%r` ở `query_understanding_service`; handler bắt mọi lỗi (chat, notes, trials ×2, middleware, ghi lịch sử chat ×2) dùng `log_exception_without_message` (loại + stack, không thông điệp). `tests/test_log_privacy.py`: chạy 2 route chính với chuỗi đánh dấu trong câu hỏi, đoạn ghi chép, câu trả lời và thông điệp exception, kiểm không bản ghi log nào chứa chúng; kiểm tĩnh không lời gọi log nào truyền biến chứa văn bản (trừ qua `len()`). |
+| Frontend | Không đổi code: Chat và Vở ghi đã hiện status mới nhất cho đến khi có câu trả lời. Backend giả e2e của Chat đổi theo thứ tự sự kiện mới; thêm ca "kiểm lại". |
+
+Lệch so với kế hoạch Mục 5, có lý do từ số đo:
+1. **Câu từ chối một phần vẫn bị kiểm.** Câu hỏi đo đầu tiên cho thấy: câu trả lời có cụm "không tìm thấy nội dung liên quan" ở một phần thì bỏ qua cả Rule 9 lẫn kiểm lộ tên (cả trên main) và được gửi nguyên văn. Câu đó khẳng định sai rằng Điều 13 BLHS không tồn tại (corpus: BLHS Điều 13 "Phạm tội do dùng rượu, bia hoặc chất kích thích mạnh khác"). Nay hai guard chạy trên mọi câu trả lời khác câu từ chối cố định. Production có 4 câu như vậy đã được gửi không qua kiểm (Mục 6.4).
+2. **Cùng số Điều ở bộ luật kia mà corpus có thì được bổ sung** (`supplementable_same_number`), và phụ lục prompt nêu tiêu đề cả hai Điều. Kế hoạch ban đầu cấm hẳn, nhưng như vậy sẽ chặn một câu so sánh đúng ("Điều 13 BLTTHS và Điều 13 BLHS"). Chỉ cặp corpus không có mới là `wrong_law`.
+3. **Sửa bộ tách dùng chung:** văn bản chunk bị ngắt dòng từ PDF ("Điều 164 của Bộ luật\nnày") và cụm "điều luật"/"pháp luật" từng bị hiểu là văn bản khác. Đã gây 1 lần bắt oan trong đo đạc (Mục 6.3). Test Phiên tòa vẫn qua.
+4. Nhánh viết lại (`summarize_previous`, `explain_simpler`) và nhánh hội thoại (`request_scenario`, `answer_evaluation`) không tra bổ sung: nguồn của chúng là câu trả lời trước/hội thoại, không phải truy xuất. Điều mới chỉ bị cấm, sinh lại 1 lần, rồi về câu dự phòng sẵn có của nhánh.
+
+### 6.3 Đo trước/sau (Gemini thật)
+
+- Bộ câu hỏi: `backend/evaluation/rule9_eval_set.json`, 25 câu tự soạn (cùng số Điều ở hai bộ luật, so sánh và thủ tục nhiều Điều, câu dễ nhầm văn bản), Điều kỳ vọng đối chiếu tiêu đề trong `chunks.json`. Script: `backend/evaluation/run_rule9_eval.py`.
+- Thiết kế ghép cặp: lượt sinh đầu dùng đúng prompt của main, nên "trước" = logic của main (Rule 9 theo số, chỉ giữ lại khi có tài liệu tham khảo, câu từ chối một phần không kiểm, chip theo số) áp lên chính lượt sinh đó; "sau" = cái bản mới thật sự gửi. Bỏ bước hiểu câu hỏi (câu độc lập).
+- Trần 80 lời gọi. Ước lượng 5 lời gọi/câu (HyDE 1, embedding 2, xếp hạng lại 1, sinh 1) + sinh lại → khoảng 14 câu, không đủ 25. **Chạy 14/25 câu** (theo thứ tự ưu tiên; dừng khi còn dưới 7 lời gọi). Thực tế 72 lời gọi + 5 lời gọi của một lần chạy thử (câu s1 với code trước bản sửa 6.2.1, không dùng làm số "sau") = **77/80**; không gặp 402/429.
+
+| Chỉ số (14 câu) | Trước (logic main) | Sau (bản mới, như đã chạy) |
+|---|---|---|
+| Câu bị thay bằng fallback | 0 | 0 |
+| Câu gửi đi có trích dẫn sai mà không bị chặn hay đánh dấu | 1 (s1: từ chối một phần, nói Điều 13 BLHS "không tồn tại") | 0 |
+| Câu có phát hiện cứng ở lượt sinh đầu | 0 (guard theo số không thấy) | 2 (1 sau khi sửa bộ tách) |
+| Câu được sinh lại / được cứu bởi tra bổ sung + sinh lại | 0 / 0 | 2 / 2 |
+| Chip sai cặp | 2/48 (s3: chip Điều 51 Quyết định 505 cạnh Điều 51 BLHS/BLTTHS; x2: chip Điều 13 Quyết định 06 cạnh Điều 13 BLTTHS) | 0/46 |
+| Thời gian đến khi có câu trả lời, trung vị / p90 | 9,12 / 10,10 giây | 9,37 / 11,77 giây |
+| Lời gọi Gemini mỗi câu (không gồm hiểu câu hỏi) | 5,00 | 5,14 |
+
+Phân loại tay các phát hiện ở lượt sinh đầu (đối chiếu `chunks.json`):
+
+| Câu | Trích dẫn | Nhóm | Sau |
+|---|---|---|---|
+| s1 | Điều 13 BLHS (câu hỏi hỏi đúng Điều này; corpus có, tiêu đề "Phạm tội do dùng rượu, bia hoặc chất kích thích mạnh khác") | (i) | Bổ sung + sinh lại: câu trả lời mô tả Điều 13 BLHS đúng như corpus ("Người phạm tội trong tình trạng mất khả năng nhận thức ... thì vẫn phải chịu trách nhiệm hình sự"); chip BLTTHS 13 và BLHS 13. ĐÚNG. |
+| p2 | Điều 164 BLTTHS, về cơ quan được giao nhiệm vụ tiến hành một số hoạt động điều tra ra quyết định khởi tố | (iv) bắt oan: Điều 153 khoản 2 trong corpus ghi "trong trường hợp quy định tại Điều 164 của Bộ luật này" | Được cứu (mất 1 lời gọi, lượt sinh lại 3,1 giây). Nguyên nhân (ngắt dòng PDF) đã sửa; kiểm lại offline 14 câu với bộ tách đã sửa: không còn phát hiện này. |
+
+Tổng: (i) 1, (ii) 0, (iii) 0, (iv) 1 (đã sửa nguyên nhân). Phát hiện mềm: 2 `ambiguous_law` (s3, x3: dẫn đúng, chỉ log), 1 `other_law_ungrounded` do cụm "điều luật" (đã sửa). Mẫu 14 câu là nhỏ: chỉ cho thấy hướng, không phải tỷ lệ.
+
+Đầu ra thô (ngoài repo, không commit): `/private/tmp/claude-501/-Users-macbook-Desktop-TTHS-Buddy/04ce4749-775c-4469-8ebd-8b25517edf75/scratchpad/rule9/` (`eval_run.jsonl`, `eval_review.txt`, `dry2.jsonl`).
+
+### 6.4 Mốc production trước deploy (chỉ đếm, `chat_query_logs`, đến 2026-12-01)
+
+Loại tài khoản đánh giá: 55 tài khoản, không có `tthsdiag-*`, `EVAL_USER_EMAIL` không có trong `.env`, nên **không loại được** tài khoản nào (số dưới có thể gồm lượt chạy `run_evaluation.py` cũ).
+
+| Đại lượng (từ khi có cột Rule 9) | Chat | Vở ghi |
+|---|---|---|
+| Lượt đã chạy Rule 9 | 109 | 13 |
+| Trả lời sạch (tất cả đi đường giữ lại) | 80 | 13 |
+| Bị Rule 9 chặn cứng | 15 (15/95 ≈ 15,8% số lượt có câu trả lời) | 0 |
+| Câu từ chối (fallback) không có vi phạm | 14, trong đó **4 là câu từ chối một phần** (câu trả lời khác câu fallback cố định) đã gửi mà không qua Rule 9 | 0 |
+| Tài khoản khác nhau | 12 (Chat + Vở ghi) | |
+
+So sánh sau deploy: cùng phép đếm; với bản mới, `rule9_ungrounded_dieu_numbers` khác rỗng + `is_fallback=false` là số câu được cứu; trường `rule9` trên dòng END của telemetry cho loại phát hiện.
+
+### 6.5 Rủi ro còn lại
+
+- Độ trễ: câu cần sinh lại chờ thêm một lượt sinh (đo: lượt sinh lại 2,5 và 3,1 giây). Lấy lại cảm giác chữ chạy là phương án E.
+- Bổ sung `supplementable_same_number`: nếu mô hình vẫn nêu sai bộ luật sau khi thấy cả hai tiêu đề, câu đi qua với chip trỏ tới Điều thật của bộ luật đã nêu (người học mở chip sẽ thấy nội dung khác). Chưa gặp trong đo.
+- Kiểm theo cặp chỉ dựa vào tên văn bản viết gần số Điều. "Luật Tố tụng hình sự" (thiếu chữ "Bộ") bị hiểu là văn bản khác nên chỉ kiểm mềm. Bộ tách dùng chung với Phiên tòa.
+- Rule 9 kiểm số Điều và văn bản, không kiểm nội dung khẳng định về Điều đó (câu s1 lượt đầu: số đúng, nội dung sai). Tra bổ sung giúp mô hình sửa, nhưng không có guard nội dung.
+- Traceback trong log vẫn có tên file/dòng; thông điệp exception đã bị bỏ ở các handler bắt mọi lỗi, nhưng `logger.exception` ở các chỗ bắt lỗi hẹp trong service (parse JSON, gọi Gemini) vẫn in thông điệp. Đã đọc: các thông điệp đó không chứa văn bản người dùng (JSONDecodeError, KeyError, lỗi HTTP của Gemini).
+- `chat_query_logs.rule9_ungrounded_dieu_numbers` đổi nghĩa từ bản này (Mục 6.2); số cũ và mới không cộng thẳng được.
+
 ## Giả định đã dùng
 
 - Phân đường trong `chat_query_logs` suy từ cờ (không có cột đường): `multipart_missing_parts` khác null → nhiều phần; `is_fallback` và có vi phạm → giữ lại bị chặn; `used_academic_reference` → giữ lại; còn lại → gửi dần hoặc ẩn danh. Cột `used_academic_reference` bị xóa về false khi fallback, nên 14 lượt fallback không vi phạm không biết đường.
 - "Điều tồn tại trong corpus" so trong mọi văn bản `legal_text`; số Điều ở production không có tên văn bản đi kèm.
 - Phân loại offline: tên văn bản lấy trong cùng câu, tối đa 90 ký tự sau "Điều N"; đã đọc tay mọi lượt bị cờ và các lượt "dẫn chiếu chéo".
 - Không chạy `explain_simpler`/`summarize_previous` offline (cần lượt trước có thật, và trần lời gọi ưu tiên câu hỏi dẫn nhiều Điều).
+- (Pha 2) Nhánh viết lại/hội thoại không tra bổ sung (Mục 6.2, điểm 4). Không có tài khoản đánh giá để loại khỏi số production (Mục 6.4). "Trước" trong Mục 6.3 tính bằng logic của main trên cùng lượt sinh đầu, không chạy lại main (tiết kiệm lời gọi; prompt lượt đầu giống hệt main).
