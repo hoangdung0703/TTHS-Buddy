@@ -15,6 +15,8 @@ interface ArticleModalProps {
   // The pill that was clicked (event.currentTarget), where focus returns on close.
   opener: HTMLElement | null;
   onClose: () => void;
+  // Where the text comes from: the signed-in route by default, the public one on the landing page.
+  loadArticle?: (dieuNumber: string, lawVersion: string) => Promise<LegalArticle>;
 }
 
 // Citation-pill "read full article" panel (see requirements.md "Feature nhỏ - Xem toàn văn
@@ -23,7 +25,7 @@ interface ArticleModalProps {
 // Rendered in a portal on document.body: the pills that open it sit inside cards, sticky docks
 // and drawers that create their own stacking context (e.g. "relative z-10"), and a fixed overlay
 // left inside one of those is painted under that context's later siblings.
-export function ArticleModal({ citation, opener, onClose }: ArticleModalProps) {
+export function ArticleModal({ citation, opener, onClose, loadArticle = getLegalArticle }: ArticleModalProps) {
   const [article, setArticle] = useState<LegalArticle | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -38,7 +40,7 @@ export function ArticleModal({ citation, opener, onClose }: ArticleModalProps) {
     setError(null);
     setArticle(null);
 
-    getLegalArticle(citation.dieu_number, citation.law_version)
+    loadArticle(citation.dieu_number, citation.law_version)
       .then((result) => {
         if (!cancelled) {
           setArticle(result);
@@ -48,10 +50,13 @@ export function ArticleModal({ citation, opener, onClose }: ArticleModalProps) {
         if (cancelled) {
           return;
         }
+        const status = fetchError instanceof ApiError ? fetchError.status : null;
         const message =
-          fetchError instanceof ApiError && fetchError.status === 404
+          status === 404
             ? "Không tìm thấy toàn văn Điều này trong dữ liệu đã nạp."
-            : "Không thể tải toàn văn Điều luật, vui lòng thử lại.";
+            : status === 429
+              ? "Bạn tra hơi nhanh. Vui lòng thử lại sau một phút."
+              : "Không thể tải toàn văn Điều luật, vui lòng thử lại.";
         setError(message);
       })
       .finally(() => {
@@ -63,7 +68,7 @@ export function ArticleModal({ citation, opener, onClose }: ArticleModalProps) {
     return () => {
       cancelled = true;
     };
-  }, [citation.dieu_number, citation.law_version]);
+  }, [citation.dieu_number, citation.law_version, loadArticle]);
 
   // Scroll lock, focus trap, Esc (this dialog only, not a drawer it was opened from) and focus
   // back to the pill that opened it.
@@ -121,7 +126,7 @@ export function ArticleModal({ citation, opener, onClose }: ArticleModalProps) {
           ) : null}
 
           {!isLoading && error !== null ? (
-            <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            <div data-testid="article-modal-error" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
               <AlertCircle className="h-4 w-4 shrink-0" />
               {error}
             </div>

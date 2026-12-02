@@ -48,21 +48,16 @@ import type {
   TrialUtterance,
   WeakTopic
 } from "@/lib/types";
+import { ApiError } from "@/lib/apiError";
 import { createTrialFeatureCache, type TrialFeatureStatus, type TrialFeatureUser } from "@/lib/trialFeatureCache";
 import { parseTrialErrorBody, type ParsedTrialError } from "@/lib/trialRules";
 import { getSupabaseClient } from "@/lib/supabaseClient";
 
 const DEFAULT_API_BASE_URL = "http://localhost:8000";
 
-export class ApiError extends Error {
-  public readonly status: number;
-
-  public constructor(status: number, message: string) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-  }
-}
+// Defined in its own module so code outside this file (the landing page's public lookup) can throw
+// it without importing the Supabase client; re-exported here for every existing import.
+export { ApiError };
 
 function getApiBaseUrl(): string {
   return process.env.NEXT_PUBLIC_API_BASE_URL ?? DEFAULT_API_BASE_URL;

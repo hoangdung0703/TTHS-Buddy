@@ -132,12 +132,16 @@ export const world = {
   decisionPut: null,
   // Chat (contract of /api/chat/*): stored conversations by id, and the POST /api/chat/query bodies.
   chat: baseChat(),
-  requests: []
+  requests: [],
+  // Public article lookup (landing page): "ok" | "404" | "429", and the requests it received.
+  publicLegal: "ok",
+  publicLegalRequests: []
 };
 
 export function resetWorld() {
   Object.assign(world, { flag: "on", allowedEmails: null, head: null, delay: 0, config: config(), role: "ksv", state: baseState(), utterances: makeUtterances(), turn: null, create: null,
-    clerk: baseClerk(), notesPut: null, draftPut: null, finalize: null, clerkBodies: [], decisionPut: null, chat: baseChat(), requests: [] });
+    clerk: baseClerk(), notesPut: null, draftPut: null, finalize: null, clerkBodies: [], decisionPut: null, chat: baseChat(), requests: [],
+    publicLegal: "ok", publicLegalRequests: [] });
 }
 
 // Contract 3.3: role_brief only in a defendant session; for every other role the key is absent.
@@ -171,6 +175,16 @@ async function handleApi(route) {
   }
   const email = emailFromAuthorization(request.headers().authorization);
   world.requests.push({ method, path, email });
+  if (path.startsWith("/api/public/legal/articles/")) {
+    // Landing page lookup (anonymous route): world.publicLegal picks found / not found / rate limited.
+    const dieu = decodeURIComponent(path.split("/").pop());
+    const code = new URL(request.url()).searchParams.get("code");
+    world.publicLegalRequests.push({ dieu, code, authorized: Boolean(request.headers().authorization) });
+    if (world.publicLegal === "429") return route.fulfill(json(429, { error: { code: "rate_limit_exceeded", message: "Too many requests" } }));
+    if (world.publicLegal === "404" || !["bltths", "blhs"].includes(code)) return route.fulfill(json(404, { error: { code: "article_not_found", message: "Article not found" } }));
+    return route.fulfill(json(200, { dieu_number: dieu, dieu_title: `Tiêu đề giả định ${dieu}`, law_version: code, source_document: "e2e",
+      full_text: `Điều ${dieu}. Tiêu đề giả định ${dieu}\n\n1. Đoạn điều luật giả định, chỉ để kiểm bố cục hộp thoại.` }));
+  }
   if (path.startsWith("/api/legal/articles/")) {
     // Fictional full text, long enough that the law dialog scrolls inside itself.
     const dieu = decodeURIComponent(path.split("/").pop());

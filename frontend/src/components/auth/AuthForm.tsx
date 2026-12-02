@@ -8,6 +8,7 @@ import { ArrowLeft, Eye, EyeOff, Scale } from "lucide-react";
 import { BackgroundOrbs } from "@/components/brand/BackgroundOrbs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { safeNextPath, signInPath } from "@/lib/authRedirect";
 import { getSupabaseClient } from "@/lib/supabaseClient";
 import { warmUpBackend } from "@/lib/serverWakeup";
 
@@ -55,6 +56,14 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [loading, setLoading] = useState<boolean>(false);
   const [message, setMessage] = useState<string>("");
   const [error, setError] = useState<string>("");
+  // Where to land after signing in: ?next=<same-origin path> (e.g. a landing-page role card asking
+  // for /trial/new?role=ksv), else the dashboard. Read in an effect: no useSearchParams, so the
+  // page stays statically rendered without a Suspense boundary.
+  const [nextPath, setNextPath] = useState<string>(safeNextPath(null));
+
+  useEffect(() => {
+    setNextPath(safeNextPath(new URLSearchParams(window.location.search).get("next")));
+  }, []);
 
   // Wake the backend while the student is still typing their credentials, so a Render Free cold
   // boot overlaps the form instead of being paid in full on their first request after signing in.
@@ -68,7 +77,7 @@ export function AuthForm({ mode }: AuthFormProps) {
 
     void supabase.auth.getSession().then(({ data }) => {
       if (data.session !== null) {
-        router.replace("/dashboard");
+        router.replace(safeNextPath(new URLSearchParams(window.location.search).get("next")));
       }
     });
   }, [router]);
@@ -121,7 +130,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         return;
       }
 
-      router.replace("/dashboard");
+      router.replace(nextPath);
     } catch (submitError) {
       const errorMessage = submitError instanceof Error ? submitError.message : "Authentication failed";
       setError(errorMessage);
@@ -253,7 +262,7 @@ export function AuthForm({ mode }: AuthFormProps) {
             {isSignIn ? "Chưa có tài khoản?" : "Đã có tài khoản?"}{" "}
             <Link
               className="font-medium text-primary underline-offset-4 hover:underline"
-              href={isSignIn ? "/register" : "/login"}
+              href={signInPath(nextPath, isSignIn ? "/register" : "/login")}
             >
               {isSignIn ? "Đăng ký" : "Đăng nhập"}
             </Link>

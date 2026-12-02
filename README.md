@@ -148,12 +148,13 @@ and writes full per-question detail to `backend/evaluation/results.json`.
 
 ## API reference
 
-All routes except `/api/health` require a Supabase JWT (`Authorization: Bearer <token>`); an
+All routes except `/api/health` and `/api/public/*` require a Supabase JWT (`Authorization: Bearer <token>`); an
 invalid/missing token returns 401.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | Liveness check, `{"status": "ok"}` |
+| GET | `/api/public/legal/articles/{dieu}?code=bltths\|blhs` | No auth, landing page lookup: full text of one Điều of BLTTHS or BLHS (0 LLM calls; 422 `invalid_article_reference`, 404 `article_not_found`, 429 per IP 20/min plus 300/min shared) |
 | GET | `/api/chat/suggestions` | Static cold-start question chips |
 | POST | `/api/chat/query` | Ask a question; grounded RAG answer + citations + follow-up chips |
 | GET | `/api/quiz/sets` | List the MCQ quiz sets |

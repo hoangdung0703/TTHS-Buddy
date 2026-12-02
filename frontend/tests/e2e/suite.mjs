@@ -12,6 +12,7 @@ import {
   BASE, baseState, CHAT_ANSWER, CHAT_CITATIONS, check, chromium, failureCount, fulfillError, fulfillJson, fulfillSse, installStreamingTurn, newPage, noPageOverflow, signIn, signOut,
   openHearing, resetWorld, scrollInfo, sseEvent, world
 } from "./lib.mjs";
+import { runLandingChecks } from "./landing.mjs";
 import { ASSESSOR_MARK, CHAIR_MARK, DEBATE_NOTE, ORDER_NOTE, PRONOUNCE_MARK, chairDecisionPut, chairState, chairTurn, newChair } from "./chair.mjs";
 
 const SHOTS = process.env.E2E_SHOTS ?? null;
@@ -2559,6 +2560,11 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
   await context.close();
 }
 
-check("console: no transcript text, no page errors", badConsole.length === 0);
+// =============================== Landing page ===============================
+await runLandingChecks({ open, shot, waitUntil });
+const badConsoleAfterLanding = consoleMessages.filter((m) => /Uncaught|TypeError/.test(m));
+if (process.env.E2E_DEBUG) badConsoleAfterLanding.forEach((m) => console.log(`  console: ${m.slice(0, 200)}`));
+
+check("console: no transcript text, no page errors", badConsole.length === 0 && badConsoleAfterLanding.length === 0);
 await browser.close();
 console.log(failureCount() === 0 ? "ALL PASS" : `${failureCount()} FAILED`);

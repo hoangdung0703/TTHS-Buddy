@@ -30,6 +30,10 @@
      this token, but keep it a genuine red regardless. */
   --destructive: 0 84% 60%;
   --destructive-foreground: 210 40% 98%;
+  /* Printed-statute accents (landing page): brick red for Điều numbers (#9B3426, 6.3:1 on the
+     paper background) and a warm hairline rule (#D3CABA) for ruled lines. */
+  --rubric: 8 61% 38%;
+  --rule: 37 22% 78%;
   --border: 235 20% 88%;
   --input: 235 20% 88%;
   --ring: 235 52% 25%;
