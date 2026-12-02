@@ -198,14 +198,34 @@ class SingleQuestionTest(FlowCase):
         self.assertNotIn("Điều 999", retry_user)
         self.assertFalse(result.is_fallback)
 
-    def test_wrong_code_is_regenerated_without_supplementing_the_other_article(self):
+    def test_same_number_other_code_is_supplemented_with_both_titles_named(self):
         model = FakeModel("Theo Điều 298 Bộ luật Hình sự, Tòa án xét xử ...",
                           "Theo Điều 298 Bộ luật Tố tụng hình sự, Tòa án xét xử ...")
         events, result = self.run_chat(model, retrieval((BLTTHS_DOCUMENT, "298")))
-        self.assertNotIn("Tội vi phạm quy định về xây dựng", model.calls[1][1])
-        self.assertIn("Không được nêu: Điều 298 BLHS", model.calls[1][0])
+        retry_system, retry_user = model.calls[1]
+        self.assertIn("Tội vi phạm quy định về xây dựng", retry_user)
+        self.assertIn("Điều 298 BLHS (Tội vi phạm quy định về xây dựng) - khác với Điều 298 BLTTHS", retry_system)
+        # The model corrected the code: only the BLTTHS chip, not the supplemented BLHS one.
         self.assertEqual(self.chips(events), [(VERSIONS[BLTTHS_DOCUMENT], "298")])
         self.assertFalse(result.is_fallback)
+
+    def test_wrong_code_the_corpus_lacks_is_forbidden(self):
+        model = FakeModel("Theo Điều 15 Bộ luật Hình sự ...", "Theo Điều 15 Bộ luật Tố tụng hình sự ...")
+        events, result = self.run_chat(model, retrieval((BLTTHS_DOCUMENT, "15")))
+        self.assertIn("Không được nêu: Điều 15 BLHS", model.calls[1][0])
+        self.assertEqual(self.chips(events), [(VERSIONS[BLTTHS_DOCUMENT], "15")])
+        self.assertFalse(result.is_fallback)
+
+    def test_partial_refusal_is_still_checked(self):
+        # Measured 2026-12-02 (eval s1): an answer that refuses one part but cites law in another
+        # used to skip rule 9 because it contains the refusal phrase.
+        partial = ("1. Theo Điều 13 BLTTHS ... 2. Xin lỗi, tôi không tìm thấy nội dung liên quan ... "
+                   "Điều 999 BLTTHS không tồn tại.")
+        model = FakeModel(partial, "1. Theo Điều 13 BLTTHS ... 2. Xin lỗi, tôi không tìm thấy nội dung liên quan.")
+        events, result = self.run_chat(model, retrieval((BLTTHS_DOCUMENT, "13")))
+        self.assertEqual(len(model.calls), 2)
+        self.assertEqual(result.rule9_ungrounded_dieu_numbers, ["999"])
+        self.assertNotIn("999", self.answer(events))
 
     def test_failed_regeneration_call_fails_closed(self):
         class Broken(FakeModel):

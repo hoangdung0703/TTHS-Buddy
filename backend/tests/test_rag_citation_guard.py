@@ -58,12 +58,21 @@ class PairCheckTest(unittest.TestCase):
         self.assertEqual(kinds(result), (["not_in_corpus"], []))
         self.assertEqual(result.supplementable_pairs(), [])
 
-    def test_right_number_wrong_code_is_wrong_law_even_when_that_pair_exists(self):
-        # Only BLTTHS 298 was given; "Điều 298 Bộ luật Hình sự" exists in the corpus (another
-        # article entirely) but must not be silently supplemented.
-        g = guard.grounding_from_payloads([p(BLTTHS_DOCUMENT, "298")])
-        result = guard.check("Theo Điều 298 Bộ luật Hình sự, Tòa án xét xử ...", g, {(BLHS_DOCUMENT, "298")})
+    def test_same_number_in_the_other_code_that_exists_is_supplemented_and_marked(self):
+        # Only BLTTHS 13 was given; "Điều 13 Bộ luật Hình sự" exists (another article entirely).
+        # Measured 2026-12-02 (eval s1): the student asked about both, so forbidding it would block
+        # a correct comparison. It is supplemented, marked so the retry names both titles.
+        g = guard.grounding_from_payloads([p(BLTTHS_DOCUMENT, "13")])
+        result = guard.check("Điều 13 Bộ luật Hình sự quy định ...", g, {(BLHS_DOCUMENT, "13")})
+        self.assertEqual(kinds(result), (["supplementable_same_number"], []))
+        self.assertEqual(result.supplementable_pairs(), [(BLHS_DOCUMENT, "13")])
+        self.assertEqual(result.same_number_pairs(), [(BLHS_DOCUMENT, "13")])
+
+    def test_right_number_wrong_code_that_does_not_exist_is_wrong_law(self):
+        g = guard.grounding_from_payloads([p(BLTTHS_DOCUMENT, "456")])
+        result = guard.check("Theo Điều 456 Bộ luật Hình sự, thủ tục rút gọn ...", g, set())
         self.assertEqual(kinds(result), (["wrong_law"], []))
+        self.assertEqual(result.supplementable_pairs(), [])
 
     def test_cross_reference_keeps_the_law_named_inside_the_chunk(self):
         text = ("Điều 155. Chỉ được khởi tố vụ án hình sự về tội phạm quy định tại khoản 1 các điều 134, 135, "

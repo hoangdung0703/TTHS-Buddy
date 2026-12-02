@@ -177,7 +177,8 @@ async def stream_answer_about_passage(
     guard_fail_closed = False
     rule9_ungrounded: list[str] = []
     extra_chunks: list[RetrievedChunk] = []
-    if answer_text and not _is_fallback_answer(answer_text):
+    # Checked even when the answer contains the refusal phrase: a partial refusal can cite law.
+    if answer_text.strip() and answer_text.strip() != FALLBACK_ANSWER:
         n_legal = len(retrieval.legal_primary)
 
         async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:

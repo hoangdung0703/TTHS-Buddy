@@ -962,10 +962,18 @@ async def _rule9_guard(answer_text: str, grounding: guard.Grounding, regenerate:
 
     to_add = first.supplementable_pairs()[:RULE9_MAX_SUPPLEMENT] if supplement else []
     extra_chunks = [chunk for pair in to_add for chunk in found[pair]]
-    added_labels = [f"Điều {dieu} {guard.CORE_SHORT_NAMES[doc]}"
-                    + (f" ({found[(doc, dieu)][0].payload.get('dieu_title')})"
-                       if found[(doc, dieu)][0].payload.get("dieu_title") else "")
-                    for doc, dieu in to_add]
+    same_number = set(first.same_number_pairs())
+
+    def label(document: str, dieu: str) -> str:
+        title = found[(document, dieu)][0].payload.get("dieu_title")
+        text = f"Điều {dieu} {guard.CORE_SHORT_NAMES[document]}" + (f" ({title})" if title else "")
+        if (document, dieu) in same_number:
+            other = guard.BLHS_DOCUMENT if document == guard.BLTTHS_DOCUMENT else guard.BLTTHS_DOCUMENT
+            text += (f" - khác với Điều {dieu} {guard.CORE_SHORT_NAMES[other]} đã có trong NGỮ CẢNH; "
+                     "kiểm tra lại tên văn bản")
+        return text
+
+    added_labels = [label(doc, dieu) for doc, dieu in to_add]
     forbidden_labels = sorted({f.label() for f in first.hard if f.pair() not in to_add})
     addendum = build_rule9_retry_addendum(source, added_labels, forbidden_labels)
 
@@ -979,7 +987,7 @@ async def _rule9_guard(answer_text: str, grounding: guard.Grounding, regenerate:
         logger.warning("Rule 9 regeneration failed (%s) - failing closed", type(error).__name__)
         new_text = ""
 
-    if not new_text.strip() or _is_fallback_answer(new_text) or (extra_check and not extra_check(new_text)):
+    if not new_text.strip() or (extra_check and not extra_check(new_text)):
         outcome.failed = True
         summary["outcome"] = "fallback"
         telemetry.set_rule9(summary)
@@ -1608,7 +1616,9 @@ async def stream_answer_question(
         rule9_fail_closed = False
         rule9_ungrounded: list[str] = []
         rule9_extra_chunks: list[RetrievedChunk] = []
-        if answer_text and not _is_fallback_answer(answer_text):
+        # Checked whenever there is text, even if it contains the refusal phrase: a partial
+        # refusal can still cite law (measured 2026-12-02, it used to skip the check entirely).
+        if answer_text.strip() and answer_text.strip() != FALLBACK_ANSWER:
             # Grounded against the UNION of every sub-question's own legal_primary; a supplemented
             # Điều is added to every PHAN's context for the one regeneration.
             async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:
@@ -1813,8 +1823,11 @@ async def stream_answer_question(
     rule9_extra_chunks: list[RetrievedChunk] = []
     names = anonymized_names or []
 
-    if needs_anonymization and answer_text and not _is_fallback_answer(answer_text) \
-            and _answer_leaks_real_name(answer_text, names):
+    # Both guards run whenever there is text other than the plain refusal: an answer that refuses
+    # one part can still name a person or cite law in another (measured 2026-12-02 - such answers
+    # used to skip both checks because they contain the refusal phrase).
+    has_content = bool(answer_text.strip()) and answer_text.strip() != FALLBACK_ANSWER
+    if needs_anonymization and has_content and _answer_leaks_real_name(answer_text, names):
         logger.warning(
             "Anonymized generation still named a real person from anonymized_names - "
             "failing closed to the generic safe-answer fallback"
@@ -1822,7 +1835,7 @@ async def stream_answer_question(
         answer_text = ANONYMIZATION_LEAK_FALLBACK_ANSWER
         leaked_real_name = True
         telemetry.set_answer_flags(guard_tripped="anonymization_leak")
-    elif answer_text and not _is_fallback_answer(answer_text):
+    elif has_content:
         n_legal = len(retrieval.legal_primary)
 
         async def regenerate(extra: list[RetrievedChunk], addendum: str) -> str:
@@ -1849,7 +1862,7 @@ async def stream_answer_question(
         else:
             answer_text = outcome.answer
             rule9_extra_chunks = outcome.extra_chunks
-        if needs_anonymization and not rule9_fail_closed:
+        if needs_anonymization and not rule9_fail_closed and not _is_fallback_answer(answer_text):
             answer_text = f"{answer_text.rstrip()}\n\n{ANONYMIZATION_DISCLAIMER}"
 
     yield ("answer_delta", ChatStreamAnswerDeltaEvent(delta=answer_text))

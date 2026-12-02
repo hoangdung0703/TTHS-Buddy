@@ -13,9 +13,13 @@ Each citation in an answer is classified:
 - hard, triggers one regeneration (and the fallback if it survives):
   - "supplementable": a BLTTHS/BLHS pair outside the grounding that exists in the corpus. The
     caller looks it up (exact Qdrant lookup, no LLM call) and adds it to the context;
+  - "supplementable_same_number": the same, but Điều N of the OTHER code was given - either the
+    statute name is wrong or the answer really needs both codes' Điều N ("Điều 13 BLTTHS và Điều
+    13 BLHS"). It is supplemented too, and the retry instruction names both titles so the model
+    can tell them apart (measured 2026-12-02: forbidding it blocked a correct comparison);
   - "not_in_corpus": a BLTTHS/BLHS pair the corpus does not have (or only as a repealed Điều);
-  - "wrong_law": "Điều N BLHS" while only Điều N of BLTTHS was given (or the reverse) - the most
-    likely shape of a citation with the wrong statute name;
+  - "wrong_law": "Điều N BLHS" that the corpus does not have while Điều N of BLTTHS was given (or
+    the reverse) - the statute name is wrong;
   - "unknown_bare": "Điều N" with no law name anywhere in the answer and no N in the grounding;
 - soft, logged only (the user's decision 2026-12-02, Q4: other documents are not hard-checked):
   - "other_law_ungrounded": a Thông tư/Nghị định/... citation whose number is not among the
@@ -38,7 +42,8 @@ from app.services.trial_rule9 import OTHER_LAW, Citation, extract_citations
 CORE_DOCUMENTS = (BLTTHS_DOCUMENT, BLHS_DOCUMENT)
 CORE_SHORT_NAMES = {BLTTHS_DOCUMENT: "BLTTHS", BLHS_DOCUMENT: "BLHS"}
 
-HARD_KINDS = ("supplementable", "not_in_corpus", "wrong_law", "unknown_bare")
+HARD_KINDS = ("supplementable", "supplementable_same_number", "not_in_corpus", "wrong_law", "unknown_bare")
+SUPPLEMENTABLE_KINDS = ("supplementable", "supplementable_same_number")
 SOFT_KINDS = ("other_law_ungrounded", "ambiguous_law")
 
 # How far after "Điều N" to look for what identifies a non-core document ("02/2017", "Thông tư").
@@ -134,7 +139,10 @@ class CheckResult:
         return sorted({f.dieu for f in self.hard})
 
     def supplementable_pairs(self) -> list[Pair]:
-        return sorted({f.pair() for f in self.hard if f.kind == "supplementable" and f.pair()})
+        return sorted({f.pair() for f in self.hard if f.kind in SUPPLEMENTABLE_KINDS and f.pair()})
+
+    def same_number_pairs(self) -> list[Pair]:
+        return sorted({f.pair() for f in self.hard if f.kind == "supplementable_same_number" and f.pair()})
 
 
 def _resolve_bare_from_text(citations: list[Citation]) -> list[Citation]:
@@ -183,14 +191,11 @@ def check(text: str, grounding: Grounding, existing_pairs: set[Pair] | None = No
                 finding = Finding("ambiguous_law", citation.dieu, None)
         elif not grounding.allows((document, citation.dieu)):
             other_core = BLHS_DOCUMENT if document == BLTTHS_DOCUMENT else BLTTHS_DOCUMENT
-            if grounding.allows((other_core, citation.dieu)):
-                # Only the other code's Điều N was given: the statute name is the likeliest error,
-                # so the pair is not silently supplemented even when the corpus has it.
-                kind = "wrong_law"
-            elif (document, citation.dieu) in existing:
-                kind = "supplementable"
+            same_number_given = grounding.allows((other_core, citation.dieu))
+            if (document, citation.dieu) in existing:
+                kind = "supplementable_same_number" if same_number_given else "supplementable"
             else:
-                kind = "not_in_corpus"
+                kind = "wrong_law" if same_number_given else "not_in_corpus"
             finding = Finding(kind, citation.dieu, document)
         if finding is None:
             continue
