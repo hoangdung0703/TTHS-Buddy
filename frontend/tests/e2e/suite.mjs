@@ -312,8 +312,21 @@ world.turn = (route) => {
   world.state = baseState({ current_step: 5, awaiting: "ai", allowed_actions: ["continue"], version: world.state.version + 1 });
   return fulfillSse(route, added.map((u) => sseEvent("utterance", u)).join("") + sseEvent("state", world.state) + sseEvent("done", {}));
 };
+// The turn adds two lines; the second one is the newest.
+const followedSeq = String(nextSeq + 1);
 await page.getByRole("button", { name: "Tiếp tục" }).click();
-await page.waitForTimeout(1200);
+// Wait for exactly what the check asserts: the turn's last line is rendered and the transcript sits
+// at its bottom with no "Có lời mới" button. On timeout the check below reports the actual state.
+await page.waitForFunction((seq) => {
+  const items = document.querySelectorAll("[data-seq]");
+  const last = items[items.length - 1];
+  const dock = document.querySelector('[data-testid="trial-composer-dock"]');
+  let container = dock?.parentElement ?? null;
+  while (container && !/(auto|scroll)/.test(getComputedStyle(container).overflowY)) container = container.parentElement;
+  return last?.getAttribute("data-seq") === seq && container !== null
+    && container.scrollHeight - container.scrollTop - container.clientHeight <= 2
+    && document.querySelector('[data-testid="trial-new-below"]') === null;
+}, followedSeq, { timeout: 5000 }).catch(() => {});
 info = await scrollInfo(page);
 check("at bottom: new lines followed", info.distance <= 2 && info.latestVisible && (await page.getByTestId("trial-new-below").count()) === 0);
 await page.evaluate(() => document.querySelector("[data-seq]").scrollIntoView({ block: "start" }));
