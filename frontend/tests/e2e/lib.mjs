@@ -92,8 +92,14 @@ export const baseState = (overrides = {}) => ({
 // Chat: conversations { id: { title, updated_at, turns: [{ question, answer, created_at, citations }] } }.
 // `nextId` names the conversation the next question without a conversation_id starts.
 export function baseChat() {
-  return { conversations: {}, queries: [], nextId: "e2e-conv-1" };
+  // recheck: the server's Rule 9 regeneration ran, so a "kiểm lại" status precedes the answer.
+  return { conversations: {}, queries: [], nextId: "e2e-conv-1", recheck: false };
 }
+// Status lines of backend/app/services/rag_service.py (STATUS_RETRIEVING, STATUS_CROSS_CHECKING,
+// STATUS_RECHECKING).
+export const CHAT_STATUS_RETRIEVING = "Đang tra cứu luật...";
+export const CHAT_STATUS_CROSS_CHECKING = "Đang đối chiếu trích dẫn...";
+export const CHAT_STATUS_RECHECKING = "Đang kiểm lại trích dẫn...";
 export const CHAT_ANSWER = "Câu trả lời mẫu của trợ lý (dữ liệu giả định, chỉ để kiểm bố cục).";
 export const CHAT_CITATIONS = [
   { dieu_number: "119", dieu_title: "Tạm giam", law_version: "BLTTHS 2015" },
@@ -272,12 +278,14 @@ async function handleChat(route, method, path) {
     const conversation = chat.conversations[id] ?? (chat.conversations[id] = { title: body.question.slice(0, 60), updated_at: NOW(), turns: [] });
     conversation.turns.push({ question: body.question, answer: CHAT_ANSWER, created_at: NOW() });
     conversation.updated_at = NOW();
-    const half = Math.ceil(CHAT_ANSWER.length / 2);
+    // Server order since docs/rule9-stream (pha 2): every legal answer is checked before it is
+    // sent, so it arrives as ONE answer_delta after the status lines, and citations follow it.
     return fulfillSse(route,
-      sseEvent("status", { message: "Đang tra cứu luật..." })
+      sseEvent("status", { message: CHAT_STATUS_RETRIEVING })
+      + sseEvent("status", { message: CHAT_STATUS_CROSS_CHECKING })
+      + (chat.recheck ? sseEvent("status", { message: CHAT_STATUS_RECHECKING }) : "")
+      + sseEvent("answer_delta", { delta: CHAT_ANSWER })
       + sseEvent("citations", { citations: CHAT_CITATIONS, related_articles: [], conversation_id: id, rewritten_question: body.question })
-      + sseEvent("answer_delta", { delta: CHAT_ANSWER.slice(0, half) })
-      + sseEvent("answer_delta", { delta: CHAT_ANSWER.slice(half) })
       + sseEvent("suggested_followups", { suggested_followups: [] })
       + sseEvent("done", {}));
   }

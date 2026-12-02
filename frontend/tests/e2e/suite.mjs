@@ -9,7 +9,7 @@ import {
   defendantQuestion, makeUtterances, procedureNote, recordText, utt, DELIBERATION_HEADING, DELIBERATION_INTRO, MINORITY_NOTE, RETURN_NOTE, SYSTEM_DRAFTED_NOTE
 } from "./fixtures.mjs";
 import {
-  BASE, baseState, CHAT_ANSWER, CHAT_CITATIONS, check, chromium, failureCount, fulfillError, fulfillJson, fulfillSse, installStreamingTurn, newPage, noPageOverflow, signIn, signOut,
+  BASE, baseState, CHAT_ANSWER, CHAT_CITATIONS, CHAT_STATUS_CROSS_CHECKING, CHAT_STATUS_RECHECKING, CHAT_STATUS_RETRIEVING, check, chromium, failureCount, fulfillError, fulfillJson, fulfillSse, installStreamingTurn, newPage, noPageOverflow, signIn, signOut,
   openHearing, resetWorld, scrollInfo, settled, sseEvent, world
 } from "./lib.mjs";
 import { runLandingChecks } from "./landing.mjs";
@@ -2725,6 +2725,60 @@ for (const gapMs of [0, 150]) {
   const detailGets = world.requests.filter((r) => r.method === "GET" && r.path === "/api/chat/conversations/e2e-conv-1").length;
   check(`chat handoff ${tag}: on /chat/<id> the question, the answer and both citation chips are shown; no GET of the conversation (${detailGets})`,
     moved && shown && (await page.getByText(CHAT_QUESTION).count()) > 0 && chips === 2 && detailGets === 0);
+  await context.close();
+}
+
+// Rule 9 regeneration (docs/rule9-stream): the server sends "Đang đối chiếu trích dẫn..." then
+// "Đang kiểm lại trích dẫn..." before the one answer_delta. Events 400 ms apart so each status is
+// on screen long enough to observe; the waiting bubble must show each status in turn, then the
+// answer once (not twice) with its chips, and no status left behind.
+{
+  resetWorld();
+  world.chat.recheck = true;
+  ({ context, page } = await open());
+  await context.addInitScript((gap) => {
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.endsWith("/api/chat/query")) return original(input, init);
+      const response = await original(input, init);
+      const blocks = (await response.text()).split("\n\n").filter(Boolean).map((block) => `${block}\n\n`);
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        async start(controller) {
+          for (const block of blocks) {
+            await new Promise((resolve) => setTimeout(resolve, gap));
+            controller.enqueue(encoder.encode(block));
+          }
+          controller.close();
+        }
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+  }, 400);
+  await page.goto(`${BASE}/chat`);
+  const chatBox = page.getByPlaceholder("Hỏi về Luật Tố tụng Hình sự...");
+  await chatBox.waitFor({ timeout: 20000 });
+  await chatBox.fill(CHAT_QUESTION);
+  await chatBox.press("Enter");
+  const sawStatus = async (text) => page.waitForFunction((t) => document.body.innerText.includes(t), text, { timeout: 5000 })
+    .then(() => true, () => false);
+  const crossCheckShown = await sawStatus(CHAT_STATUS_CROSS_CHECKING);
+  const recheckShown = await sawStatus(CHAT_STATUS_RECHECKING);
+  const answered = await page.waitForFunction((a) => document.body.innerText.includes(a), CHAT_ANSWER, { timeout: 8000 })
+    .then(() => true, () => false);
+  await page.waitForURL("**/chat/e2e-conv-1", { timeout: 15000 }).catch(() => {});
+  await settled(page);
+  const measured = await page.evaluate(({ answer, statuses }) => {
+    const text = document.body.innerText;
+    return { answerCount: text.split(answer).length - 1, statusesLeft: statuses.filter((s) => text.includes(s)) };
+  }, { answer: CHAT_ANSWER, statuses: [CHAT_STATUS_RETRIEVING, CHAT_STATUS_CROSS_CHECKING, CHAT_STATUS_RECHECKING] });
+  const chips = await page.getByRole("button", { name: /^Điều (119|88) BLTTHS 2015$/ }).count();
+  check(`chat rule 9 recheck: "${CHAT_STATUS_CROSS_CHECKING}" then "${CHAT_STATUS_RECHECKING}" shown while waiting`,
+    crossCheckShown && recheckShown);
+  check(`chat rule 9 recheck: then the answer once (${measured.answerCount}), both chips (${chips}), no status left (${measured.statusesLeft.join(", ") || "none"})`,
+    answered && measured.answerCount === 1 && chips === 2 && measured.statusesLeft.length === 0);
+  check("chat rule 9 recheck: no horizontal page scroll", await noPageOverflow(page));
   await context.close();
 }
 
