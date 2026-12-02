@@ -1,0 +1,509 @@
+{
+ "_about": "Self-authored evaluation set for Rule 9 by (văn bản, Điều) pair - docs/rule9-stream/THIET-KE.md (pha 2). Written 2026-12-02 by the development team; not derived from any student question. Anonymous parties only. Ordered by run priority: same Điều number in two codes, then cross-code and multi-Điều comparisons and procedures (the shapes most likely to cite several Điều or the wrong statute). 'expected' lists the (law, Điều) pairs whose corpus titles match the topic - verified against ingestion/chunks.json (titles copied verbatim); they are the articles a good answer is likely to cite, not an exhaustive answer key.",
+ "laws": {
+  "BLTTHS": "Bộ luật TTHS.pdf",
+  "BLHS": "Văn bản hợp nhất BLHS 2015.pdf"
+ },
+ "cases": [
+  {
+   "id": "s1-dieu13-two-codes",
+   "category": "same_number",
+   "question": "Điều 13 Bộ luật Tố tụng hình sự và Điều 13 Bộ luật Hình sự quy định những nội dung gì? Hai điều này khác nhau ra sao?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "13",
+     "dieu_title": "Suy đoán vô tội"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "13",
+     "dieu_title": "Phạm tội do dùng rượu, bia hoặc chất kích thích mạnh khác"
+    }
+   ]
+  },
+  {
+   "id": "s2-dieu298-two-codes",
+   "category": "same_number",
+   "question": "Điều 298 trong Bộ luật Tố tụng hình sự và Điều 298 trong Bộ luật Hình sự lần lượt nói về vấn đề gì?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "298",
+     "dieu_title": "Giới hạn của việc xét xử"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "298",
+     "dieu_title": "Tội vi phạm quy định về xây dựng gây hậu quả nghiêm trọng"
+    }
+   ]
+  },
+  {
+   "id": "s3-dieu51-two-codes",
+   "category": "same_number",
+   "question": "So sánh nội dung Điều 51 Bộ luật Hình sự với Điều 51 Bộ luật Tố tụng hình sự.",
+   "expected": [
+    {
+     "law": "BLHS",
+     "dieu": "51",
+     "dieu_title": "Các tình tiết giảm nhẹ trách nhiệm hình sự"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "51",
+     "dieu_title": "Thay đổi Điều tra viên, Cán bộ điều tra"
+    }
+   ]
+  },
+  {
+   "id": "c1-detention-vs-custody",
+   "category": "comparison",
+   "question": "So sánh tạm giữ và tạm giam: đối tượng bị áp dụng, thời hạn và việc gia hạn, thời hạn tạm giam để điều tra.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "117",
+     "dieu_title": "Tạm giữ"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "118",
+     "dieu_title": "Thời hạn tạm giữ"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "119",
+     "dieu_title": "Tạm giam"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "173",
+     "dieu_title": "Thời hạn tạm giam để điều tra"
+    }
+   ]
+  },
+  {
+   "id": "x1-limitation-vs-investigation",
+   "category": "cross_code",
+   "question": "Thời hiệu truy cứu trách nhiệm hình sự và thời hạn điều tra vụ án hình sự khác nhau thế nào? Mỗi loại được quy định ở văn bản nào?",
+   "expected": [
+    {
+     "law": "BLHS",
+     "dieu": "27",
+     "dieu_title": "Thời hiệu truy cứu trách nhiệm hình sự"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "172",
+     "dieu_title": "Thời hạn điều tra"
+    }
+   ]
+  },
+  {
+   "id": "x2-wrongful-prosecution-presumption",
+   "category": "cross_code",
+   "question": "Hành vi truy cứu trách nhiệm hình sự người không có tội và không truy cứu người có tội bị xử lý thế nào, và liên quan gì đến nguyên tắc suy đoán vô tội?",
+   "expected": [
+    {
+     "law": "BLHS",
+     "dieu": "368",
+     "dieu_title": "Tội truy cứu trách nhiệm hình sự người không có tội"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "369",
+     "dieu_title": "Tội không truy cứu trách nhiệm hình sự người có tội"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "13",
+     "dieu_title": "Suy đoán vô tội"
+    }
+   ]
+  },
+  {
+   "id": "p1-summary-procedure",
+   "category": "procedure",
+   "question": "Thủ tục rút gọn trong tố tụng hình sự: điều kiện áp dụng, ai quyết định áp dụng, khi nào hủy bỏ, và thời hạn tạm giam, điều tra theo thủ tục này.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "456",
+     "dieu_title": "Điều kiện áp dụng thủ tục rút gọn"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "457",
+     "dieu_title": "Quyết định áp dụng thủ tục rút gọn"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "458",
+     "dieu_title": "Hủy bỏ quyết định áp dụng thủ tục rút gọn"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "459",
+     "dieu_title": "Tạm giữ, tạm giam để điều tra, truy tố, xét xử"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "460",
+     "dieu_title": "Điều tra"
+    }
+   ]
+  },
+  {
+   "id": "p2-report-to-prosecution",
+   "category": "procedure",
+   "question": "Trình bày các bước từ khi cơ quan có thẩm quyền tiếp nhận tố giác về tội phạm đến khi ra quyết định khởi tố vụ án, kèm thời hạn giải quyết.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "144",
+     "dieu_title": "Tố giác, tin báo về tội phạm, kiến nghị khởi tố"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "145",
+     "dieu_title": "Trách nhiệm tiếp nhận và thẩm quyền giải quyết tố giác, tin báo về tội phạm, kiến nghị khởi tố"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "147",
+     "dieu_title": "Thời hạn, thủ tục giải quyết tố giác, tin báo về tội phạm, kiến nghị khởi tố"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "153",
+     "dieu_title": "Thẩm quyền khởi tố vụ án hình sự"
+    }
+   ]
+  },
+  {
+   "id": "p3-appeal-protest-first-instance",
+   "category": "procedure",
+   "question": "Đối với bản án sơ thẩm, những ai có quyền kháng cáo, Viện kiểm sát kháng nghị trong thời hạn bao lâu, và thời hạn kháng cáo tính thế nào?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "331",
+     "dieu_title": "Người có quyền kháng cáo"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "333",
+     "dieu_title": "Thời hạn kháng cáo"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "336",
+     "dieu_title": "Kháng nghị của Viện kiểm sát"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "337",
+     "dieu_title": "Thời hạn kháng nghị"
+    }
+   ]
+  },
+  {
+   "id": "c2-cassation-vs-reopening",
+   "category": "comparison",
+   "question": "Phân biệt giám đốc thẩm và tái thẩm về căn cứ kháng nghị và thời hạn kháng nghị.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "371",
+     "dieu_title": "Căn cứ để kháng nghị theo thủ tục giám đốc thẩm"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "379",
+     "dieu_title": "Thời hạn kháng nghị theo thủ tục giám đốc thẩm"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "397",
+     "dieu_title": "Tính chất của tái thẩm"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "398",
+     "dieu_title": "Căn cứ để kháng nghị theo thủ tục tái thẩm"
+    }
+   ]
+  },
+  {
+   "id": "c3-return-file-two-stages",
+   "category": "comparison",
+   "question": "Việc trả hồ sơ để điều tra bổ sung ở giai đoạn truy tố và ở giai đoạn chuẩn bị xét xử khác nhau thế nào?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "245",
+     "dieu_title": "Trả hồ sơ vụ án để điều tra bổ sung"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "280",
+     "dieu_title": "Trả hồ sơ để điều tra bổ sung"
+    }
+   ]
+  },
+  {
+   "id": "c4-limits-first-instance-appeal",
+   "category": "comparison",
+   "question": "Giới hạn của việc xét xử sơ thẩm và phạm vi xét xử phúc thẩm khác nhau thế nào? Khi nào Tòa phúc thẩm được sửa bản án sơ thẩm?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "298",
+     "dieu_title": "Giới hạn của việc xét xử"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "345",
+     "dieu_title": "Phạm vi xét xử phúc thẩm"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "357",
+     "dieu_title": "Sửa bản án sơ thẩm"
+    }
+   ]
+  },
+  {
+   "id": "x3-victim-request-assault",
+   "category": "cross_code",
+   "question": "A bị khởi tố về tội cố ý gây thương tích theo khoản 1. Vụ án có phải khởi tố theo yêu cầu của bị hại không, và nếu bị hại rút yêu cầu thì sao?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "155",
+     "dieu_title": "Khởi tố vụ án hình sự theo yêu cầu của bị hại"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "134",
+     "dieu_title": "Tội cố ý gây thương tích hoặc gây tổn hại cho sức khỏe của người khác"
+    }
+   ]
+  },
+  {
+   "id": "x4-surrender-mitigation",
+   "category": "cross_code",
+   "question": "Tự thú và đầu thú khác nhau thế nào? Việc tiếp nhận người tự thú, đầu thú được thực hiện ra sao, và có được coi là tình tiết giảm nhẹ không?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "152",
+     "dieu_title": "Người phạm tội tự thú, đầu thú"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "51",
+     "dieu_title": "Các tình tiết giảm nhẹ trách nhiệm hình sự"
+    }
+   ]
+  },
+  {
+   "id": "x5-sentencing-factors",
+   "category": "cross_code",
+   "question": "Khi quyết định hình phạt, Tòa án căn cứ vào đâu; tình tiết giảm nhẹ, tăng nặng được áp dụng thế nào; khi nào được xử dưới mức thấp nhất của khung?",
+   "expected": [
+    {
+     "law": "BLHS",
+     "dieu": "50",
+     "dieu_title": "Căn cứ quyết định hình phạt"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "51",
+     "dieu_title": "Các tình tiết giảm nhẹ trách nhiệm hình sự"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "52",
+     "dieu_title": "Các tình tiết tăng nặng trách nhiệm hình sự"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "54",
+     "dieu_title": "Quyết định hình phạt dưới mức thấp nhất của khung hình phạt được áp dụng"
+    }
+   ]
+  },
+  {
+   "id": "c5-emergency-vs-flagrant",
+   "category": "comparison",
+   "question": "Phân biệt giữ người trong trường hợp khẩn cấp với bắt người phạm tội quả tang về căn cứ và người có thẩm quyền.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "110",
+     "dieu_title": "Giữ người trong trường hợp khẩn cấp"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "111",
+     "dieu_title": "Bắt người phạm tội quả tang"
+    }
+   ]
+  },
+  {
+   "id": "c6-bail-vs-deposit",
+   "category": "comparison",
+   "question": "Bảo lĩnh và đặt tiền để bảo đảm khác nhau thế nào? Hai biện pháp này nằm trong hệ thống biện pháp ngăn chặn nào?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "109",
+     "dieu_title": "Các biện pháp ngăn chặn"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "121",
+     "dieu_title": "Bảo lĩnh"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "122",
+     "dieu_title": "Đặt tiền để bảo đảm"
+    }
+   ]
+  },
+  {
+   "id": "c7-accused-vs-defendant",
+   "category": "comparison",
+   "question": "So sánh quyền của bị can và quyền của bị cáo.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "60",
+     "dieu_title": "Bị can"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "61",
+     "dieu_title": "Bị cáo"
+    }
+   ]
+  },
+  {
+   "id": "p4-defence-counsel-appointed",
+   "category": "procedure",
+   "question": "Những ai có thể là người bào chữa, và trong trường hợp nào cơ quan có thẩm quyền phải chỉ định người bào chữa?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "72",
+     "dieu_title": "Người bào chữa"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "76",
+     "dieu_title": "Chỉ định người bào chữa"
+    }
+   ]
+  },
+  {
+   "id": "p5-evidence-chain",
+   "category": "procedure",
+   "question": "Chứng cứ là gì, được xác định từ những nguồn nào và được thu thập bằng cách nào?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "86",
+     "dieu_title": "Chứng cứ"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "87",
+     "dieu_title": "Nguồn chứng cứ"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "88",
+     "dieu_title": "Thu thập chứng cứ"
+    }
+   ]
+  },
+  {
+   "id": "c8-case-vs-accused-prosecution",
+   "category": "comparison",
+   "question": "Khởi tố vụ án hình sự và khởi tố bị can khác nhau thế nào về thẩm quyền và căn cứ?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "153",
+     "dieu_title": "Thẩm quyền khởi tố vụ án hình sự"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "179",
+     "dieu_title": "Khởi tố bị can"
+    }
+   ]
+  },
+  {
+   "id": "p6-postpone-trial",
+   "category": "procedure",
+   "question": "Phiên tòa sơ thẩm bị hoãn trong những trường hợp nào và thời hạn hoãn là bao lâu?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "297",
+     "dieu_title": "Hoãn phiên tòa"
+    }
+   ]
+  },
+  {
+   "id": "p7-trial-jurisdiction",
+   "category": "procedure",
+   "question": "Tòa án nào có thẩm quyền xét xử sơ thẩm vụ án hình sự?",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "268",
+     "dieu_title": "Thẩm quyền xét xử của Tòa án"
+    }
+   ]
+  },
+  {
+   "id": "c9-presumption-and-truth",
+   "category": "comparison",
+   "question": "Mối quan hệ giữa nguyên tắc suy đoán vô tội và nguyên tắc xác định sự thật của vụ án.",
+   "expected": [
+    {
+     "law": "BLTTHS",
+     "dieu": "13",
+     "dieu_title": "Suy đoán vô tội"
+    },
+    {
+     "law": "BLTTHS",
+     "dieu": "15",
+     "dieu_title": "Xác định sự thật của vụ án"
+    }
+   ]
+  },
+  {
+   "id": "x6-suspended-sentence-exemption",
+   "category": "cross_code",
+   "question": "Điều kiện cho hưởng án treo và các căn cứ miễn trách nhiệm hình sự khác nhau thế nào?",
+   "expected": [
+    {
+     "law": "BLHS",
+     "dieu": "65",
+     "dieu_title": "Án treo"
+    },
+    {
+     "law": "BLHS",
+     "dieu": "29",
+     "dieu_title": "Căn cứ miễn trách nhiệm hình sự"
+    }
+   ]
+  }
+ ]
+}
