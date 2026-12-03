@@ -27,7 +27,7 @@ Phong cách: Academic/legal-tech hiện đại — gọn gàng, đáng tin cậy
 
 Nguyên tắc thiết kế:
 - Whitespace rộng rãi, border mỏng thay vì shadow đậm
-- Typography: Fraunces (serif, heading/display) + Inter (sans, UI/body) qua next/font/google
+- Typography: Fraunces (serif, heading/display) + Inter (sans, UI/body), tự host qua next/font/local (`frontend/src/app/fonts/`, OFL 1.1): mỗi style một file biến thiên `wght`, chỉ gồm dải unicode-range latin + vietnamese của Google Fonts (không nạp latin-ext). Weight có sẵn: Inter 400–700, Fraunces 400–600 (thẳng và nghiêng); nghiêng serif không preload. Cần ký tự ngoài hai dải này thì phải tạo lại file font.
 - Bo góc vừa phải (rounded-lg), không bo tròn quá mức kiểu app tiêu dùng
 
 Bảng màu editorial (be ấm + indigo-navy) — DUY NHẤT xuyên suốt toàn dự án kể từ bản đồng bộ token gốc, không còn tách biệt landing/app như trước:

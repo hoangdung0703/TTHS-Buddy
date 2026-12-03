@@ -2,6 +2,27 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Metric-matched fallbacks shown while the self-hosted fonts load (layout.tsx). Values are the ones
+   next/font/google generated for Inter and Fraunces at the regular weight, kept so the swap does
+   not shift layout more than before. */
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial");
+  ascent-override: 90.44%;
+  descent-override: 22.52%;
+  line-gap-override: 0%;
+  size-adjust: 107.12%;
+}
+
+@font-face {
+  font-family: "Fraunces Fallback";
+  src: local("Times New Roman");
+  ascent-override: 84.71%;
+  descent-override: 22.09%;
+  line-gap-override: 0%;
+  size-adjust: 115.45%;
+}
+
 :root {
   /* Editorial palette (design/figma-export reference), now the ONE theme for the whole
      app - was previously scoped to Welcome/Sign in/Sign up only via a separate
