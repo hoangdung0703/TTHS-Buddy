@@ -36,7 +36,16 @@ description: Dùng khi người dùng đã duyệt một nhánh và yêu cầu r
 5. **Vercel** (khi `frontend/` đổi)
    - Poll `https://tths-buddyy.vercel.app` tối đa khoảng 15 phút, không cần đăng nhập.
    - Tìm trong các chunk JS/CSS một chuỗi **chỉ có ở bản mới** (không dùng chuỗi đã có ở bản trước).
-   - Chuỗi tiếng Việt trong bundle có thể bị mã hóa dạng `\xNN` hoặc `\uXXXX`: dò mọi dạng. Trước khi kết luận "chưa thấy", thử dò một chuỗi đã có ở bản cũ để chắc bộ dò đúng.
+   - Lấy danh sách chunk từ HTML của trang chứa chuỗi (ví dụ `/notes` có `/_next/static/chunks/app/notes/page-*.js`), không chỉ trang chủ.
+   - Bundle có thể mã hóa **lẫn** trong cùng một chuỗi: ký tự U+0080–U+00FF thành `\xNN` (`ú` → `\xfa`), các ký tự khác giữ nguyên hoặc thành `\uXXXX`. Ví dụ thật: `Hỏi AI về đoạn n\xe0y`. Đừng đoán từng dạng mã hóa của chuỗi cần tìm: **chuẩn hóa nội dung chunk** bằng cách giải mã mọi escape `\xNN` và `\uXXXX` về ký tự thật, rồi mới tìm chuỗi gốc. Ví dụ (Python):
+     ```python
+     import re
+     def decode_escapes(text):
+         return re.sub(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})",
+                       lambda m: chr(int(m.group(1) or m.group(2), 16)), text)
+     found = needle in decode_escapes(chunk_text)
+     ```
+   - **Luôn thử bộ dò trước** bằng một chuỗi đã biết có ở bản đang chạy (bản cũ), trước khi merge. Chuỗi đó không thấy thì bộ dò sai: sửa bộ dò, không kết luận "chưa deploy".
 
 6. **Render** (khi `backend/` đổi)
    - **Không deploy Render.** Báo người dùng:
