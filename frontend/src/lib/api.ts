@@ -28,7 +28,10 @@ import type {
   KeywordYesterday,
   LegalArticle,
   Note,
+  NoteAiHistory,
+  NoteAnalysis,
   NoteListResponse,
+  NotesConfig,
   NoteUpsertRequest,
   QuizGenerateResponse,
   QuizQuestion,
@@ -383,9 +386,58 @@ export async function submitQuizV2(quizSetId: number, answers: QuizSubmitRequest
 // the V2 quiz routes above).
 // ============================================================================
 
-export async function getNotes(): Promise<Note[]> {
-  const { notes } = await apiFetch<NoteListResponse>("/api/notes");
-  return notes;
+export interface NotesQuery {
+  // v2 (docs/vo-ghi/API-CONTRACT.md 3). A pre-v2 backend ignores these and returns every note.
+  q?: string;
+  chapter?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function getNotes(query: NotesQuery = {}): Promise<NoteListResponse> {
+  const params = new URLSearchParams();
+  if (query.q) params.set("q", query.q);
+  if (query.chapter) params.set("chapter", query.chapter);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  if (query.offset) params.set("offset", String(query.offset));
+  const search = params.toString();
+  return apiFetch<NoteListResponse>(`/api/notes${search ? `?${search}` : ""}`);
+}
+
+export async function getNote(noteId: string): Promise<Note> {
+  return apiFetch<Note>(`/api/notes/${encodeURIComponent(noteId)}`);
+}
+
+// Chương list, feature flags and limits. Rejects on a pre-v2 backend (no such route); the page then
+// falls back to the v1 behaviour.
+export async function getNotesConfig(): Promise<NotesConfig> {
+  return apiFetch<NotesConfig>("/api/notes/config");
+}
+
+// cited_articles + suggested_chapter for unsaved editor text. Stores nothing, calls no LLM.
+export async function analyzeNote(title: string | null, content: string): Promise<NoteAnalysis> {
+  return apiFetch<NoteAnalysis>("/api/notes/analyze", { method: "POST", body: JSON.stringify({ title, content }) });
+}
+
+export async function getNoteAiHistory(noteId: string): Promise<NoteAiHistory> {
+  return apiFetch<NoteAiHistory>(`/api/notes/${encodeURIComponent(noteId)}/ai-history?limit=50`);
+}
+
+export async function deleteNoteAiHistoryItem(noteId: string, itemId: string): Promise<void> {
+  await apiFetch<void>(`/api/notes/${encodeURIComponent(noteId)}/ai-history/${encodeURIComponent(itemId)}`, { method: "DELETE" });
+}
+
+// The `error.code` of an ApiError whose body is the app's error envelope, or null.
+export function apiErrorCode(error: unknown): string | null {
+  if (!(error instanceof ApiError)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(error.message) as { error?: { code?: unknown } };
+    return typeof parsed.error?.code === "string" ? parsed.error.code : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function createNote(request: NoteUpsertRequest): Promise<Note> {
@@ -410,19 +462,38 @@ export type NotesAskHandlers = Pick<ChatStreamHandlers, "onCitations" | "onDelta
 // POST /api/notes/ask - SSE in the same format as /api/chat/query: status -> answer_delta (one,
 // the answer is checked before it is sent) -> citations -> done, or an `error` event. The passage
 // is sent to the model and discarded server-side; it is never stored.
+export interface NotesAskOptions {
+  // v2: the note asked about; with it the answer is saved to that note's AI history.
+  noteId?: string | null;
+  // "note" = check the whole saved note (needs noteId, sends no passage).
+  scope?: "selection" | "note";
+}
+
 export async function askAboutPassage(
   passage: string,
   question: string,
   conversationId: string | null,
-  handlers: NotesAskHandlers
+  handlers: NotesAskHandlers,
+  options: NotesAskOptions = {}
 ): Promise<void> {
   const authHeader = await getAuthHeader();
+  const scope = options.scope ?? "selection";
+  const body: Record<string, unknown> = { question };
+  if (scope === "note") {
+    body.scope = "note";
+  } else {
+    body.passage = passage;
+  }
+  if (options.noteId) {
+    body.note_id = options.noteId;
+  }
+  if (conversationId) {
+    body.conversation_id = conversationId;
+  }
   const response = await fetch(`${getApiBaseUrl()}/api/notes/ask`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeader },
-    body: JSON.stringify(
-      conversationId ? { passage, question, conversation_id: conversationId } : { passage, question }
-    )
+    body: JSON.stringify(body)
   });
 
   await readSseStream(response, { ...handlers, onSuggestedFollowups: () => {}, onGradingResult: () => {} });

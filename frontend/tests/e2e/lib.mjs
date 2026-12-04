@@ -6,6 +6,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { baseNotes, handleNotes } from "./notesBackend.mjs";
 import { config, FAKE, caseFile, participants, steps, makeUtterances, recordDoc, recordText, clerkRecordDoc, clerkRecordText, chairRecordDoc, chairRecordText, roleBrief, COURT_NAME, DISCLAIMER } from "./fixtures.mjs";
 
 export const PORT = Number(process.env.E2E_PORT ?? 3011);
@@ -141,13 +142,15 @@ export const world = {
   requests: [],
   // Public article lookup (landing page): "ok" | "404" | "429", and the requests it received.
   publicLegal: "ok",
-  publicLegalRequests: []
+  publicLegalRequests: [],
+  // Vở ghi (notesBackend.mjs): mode, stored notes and AI history, request log.
+  notes: baseNotes()
 };
 
 export function resetWorld() {
   Object.assign(world, { flag: "on", allowedEmails: null, head: null, delay: 0, config: config(), role: "ksv", state: baseState(), utterances: makeUtterances(), turn: null, create: null,
     clerk: baseClerk(), notesPut: null, draftPut: null, finalize: null, clerkBodies: [], decisionPut: null, chat: baseChat(), requests: [],
-    publicLegal: "ok", publicLegalRequests: [] });
+    publicLegal: "ok", publicLegalRequests: [], notes: baseNotes() });
 }
 
 // Contract 3.3: role_brief only in a defendant session; for every other role the key is absent.
@@ -200,10 +203,18 @@ async function handleApi(route) {
   if (path.startsWith("/api/chat/")) {
     return handleChat(route, method, path);
   }
+  if (path === "/api/notes" || path.startsWith("/api/notes/")) {
+    const query = new URL(request.url()).searchParams;
+    const body = request.postData() ? JSON.parse(request.postData()) : null;
+    return handleNotes(world.notes, { method, path, query, body }, {
+      reply: (status, payload) => route.fulfill(json(status, payload)),
+      replyEmpty: (status) => route.fulfill({ status, headers: cors }),
+      replySse: (text) => fulfillSse(route, text)
+    });
+  }
   if (!path.startsWith("/api/trials")) {
     // The build runs without mock data (build.sh): the other pages get empty but well-formed answers.
     const benign = {
-      "/api/notes": { notes: [] },
       "/api/dashboard/keywords-yesterday": { keywords: [] },
       "/api/dashboard/weak-topics": { weak_topics: [] },
       "/api/dashboard/stats": { total_quiz_attempts: 0, average_score: 0, dieu_studied_count: 0 },

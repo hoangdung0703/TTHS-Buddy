@@ -84,6 +84,9 @@ export function Sidebar({ userLabel, onNavigate }: SidebarProps) {
   const { isSlow: isHistorySlow, start: startSlowNotice, stop: stopSlowNotice } = useSlowRequestNotice();
   const trialFeature = useTrialFeature();
   const navItems = trialFeature === "enabled" ? [...NAV_ITEMS, TRIAL_NAV_ITEM] : NAV_ITEMS;
+  // Vở ghi has its own list of notes: the Chat conversation history (new conversation, search,
+  // list) is not shown there and not fetched. Every other page keeps it.
+  const showChatHistory = !pathname.startsWith("/notes");
 
   // Re-fetched on every pathname change (not just once on mount) so sending a first message on
   // the bare /chat route - which creates a brand new conversation server-side - makes it appear
@@ -109,13 +112,16 @@ export function Sidebar({ userLabel, onNavigate }: SidebarProps) {
   }, [loadHistory, startSlowNotice, stopSlowNotice]);
 
   useEffect(() => {
+    if (!showChatHistory) {
+      return;
+    }
     startSlowNotice();
     void loadHistory().finally(() => stopSlowNotice());
     // Depends on the stable callbacks, NOT on the object useSlowRequestNotice returns - that object
     // is a fresh literal every render, and depending on it turned this into an infinite fetch loop
     // (fetch -> setState -> render -> new object -> fetch). Keeps the original "re-fetch on
     // pathname change" trigger and nothing else.
-  }, [pathname, loadHistory, startSlowNotice, stopSlowNotice]);
+  }, [pathname, showChatHistory, loadHistory, startSlowNotice, stopSlowNotice]);
 
   const filteredHistory = useMemo(
     () =>
@@ -230,137 +236,143 @@ export function Sidebar({ userLabel, onNavigate }: SidebarProps) {
         })}
       </nav>
 
-      <div className="px-3 pt-4">
-        <Link
-          href="/chat"
-          onClick={onNavigate}
-          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-full border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
-        >
-          <Plus className="h-4 w-4" />
-          Hội thoại mới
-        </Link>
-      </div>
-
-      <div className="px-3 pt-4">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <input
-            value={historyQuery}
-            onChange={(event) => setHistoryQuery(event.target.value)}
-            placeholder="Tìm hội thoại..."
-            className="w-full rounded-md border border-border bg-background py-2 pl-9 pr-3 text-sm text-foreground outline-none focus:border-ring"
-          />
-        </div>
-      </div>
-
-      <div className="mt-4 flex-1 overflow-y-auto px-3">
-        <p className="px-1 pb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Lịch sử</p>
-        {isHistorySlow && conversations.length === 0 ? (
-          <p className="px-1 pb-2 text-xs leading-relaxed text-muted-foreground">{SLOW_REQUEST_NOTICE}</p>
-        ) : null}
-        {historyStatus === "error" ? (
-          <div
-            role="alert"
-            data-testid="history-error"
-            className="mb-2 flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-2 text-xs text-red-700"
-          >
-            <span>Không tải được lịch sử hội thoại.</span>
-            <button
-              type="button"
-              onClick={retryHistory}
-              className="shrink-0 rounded border border-red-300 bg-white px-2 py-0.5 font-medium hover:bg-red-100"
+      {showChatHistory ? (
+        <>
+          <div className="px-3 pt-4">
+            <Link
+              href="/chat"
+              onClick={onNavigate}
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-full border border-border bg-background px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent"
             >
-              Thử lại
-            </button>
+              <Plus className="h-4 w-4" />
+              Hội thoại mới
+            </Link>
           </div>
-        ) : null}
-        {historyStatus === "ready" && conversations.length === 0 ? (
-          <p data-testid="history-empty" className="px-1 pb-2 text-xs text-muted-foreground">
-            Chưa có hội thoại nào
-          </p>
-        ) : null}
-        <ul className="space-y-1">
-          {filteredHistory.map((conversation) => {
-            const href = `/chat/${conversation.conversation_id}`;
-            const isActive = pathname === href;
-            const isEditing = editingConversationId === conversation.conversation_id;
 
-            return (
-              <li key={conversation.conversation_id} className="group relative">
-                {isEditing ? (
-                  <div className={cn("rounded-md px-3 py-2", isActive ? "bg-accent" : "bg-background")}>
-                    <input
-                      autoFocus
-                      value={editingTitle}
-                      onChange={(event) => setEditingTitle(event.target.value)}
-                      onBlur={() => void commitEditing(conversation.conversation_id)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.currentTarget.blur();
-                        } else if (event.key === "Escape") {
-                          cancelEditing();
-                        }
-                      }}
-                      className="w-full bg-transparent text-sm font-medium text-foreground outline-none"
-                    />
-                    <p className="mt-1 text-xs text-muted-foreground">{formatConversationTime(conversation.updated_at)}</p>
-                  </div>
-                ) : (
-                  <Link
-                    href={href}
-                    onClick={onNavigate}
-                    onDoubleClick={(event) => {
-                      event.preventDefault();
-                      startEditing(conversation);
-                    }}
-                    className={cn(
-                      "block w-full rounded-md py-2 pl-3 pr-24 text-left text-sm transition-colors",
-                      isActive ? "bg-accent" : "hover:bg-accent"
-                    )}
-                  >
-                    <p className="truncate font-medium text-foreground">{conversation.title}</p>
-                    <p className="mt-1 text-xs text-muted-foreground">{formatConversationTime(conversation.updated_at)}</p>
-                  </Link>
-                )}
+          <div className="px-3 pt-4">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <input
+                value={historyQuery}
+                onChange={(event) => setHistoryQuery(event.target.value)}
+                placeholder="Tìm hội thoại..."
+                className="w-full rounded-md border border-border bg-background py-2 pl-9 pr-3 text-sm text-foreground outline-none focus:border-ring"
+              />
+            </div>
+          </div>
 
-                {!isEditing ? (
-                  <div
-                    className={cn(
-                      "absolute right-0 top-1/2 flex -translate-y-1/2 items-center",
-                      "opacity-0 transition-opacity max-md:opacity-100 group-hover:opacity-100"
+          <div className="mt-4 flex-1 overflow-y-auto px-3">
+            <p className="px-1 pb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">Lịch sử</p>
+            {isHistorySlow && conversations.length === 0 ? (
+              <p className="px-1 pb-2 text-xs leading-relaxed text-muted-foreground">{SLOW_REQUEST_NOTICE}</p>
+            ) : null}
+            {historyStatus === "error" ? (
+              <div
+                role="alert"
+                data-testid="history-error"
+                className="mb-2 flex items-center justify-between gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-2 text-xs text-red-700"
+              >
+                <span>Không tải được lịch sử hội thoại.</span>
+                <button
+                  type="button"
+                  onClick={retryHistory}
+                  className="shrink-0 rounded border border-red-300 bg-white px-2 py-0.5 font-medium hover:bg-red-100"
+                >
+                  Thử lại
+                </button>
+              </div>
+            ) : null}
+            {historyStatus === "ready" && conversations.length === 0 ? (
+              <p data-testid="history-empty" className="px-1 pb-2 text-xs text-muted-foreground">
+                Chưa có hội thoại nào
+              </p>
+            ) : null}
+            <ul className="space-y-1">
+              {filteredHistory.map((conversation) => {
+                const href = `/chat/${conversation.conversation_id}`;
+                const isActive = pathname === href;
+                const isEditing = editingConversationId === conversation.conversation_id;
+
+                return (
+                  <li key={conversation.conversation_id} className="group relative">
+                    {isEditing ? (
+                      <div className={cn("rounded-md px-3 py-2", isActive ? "bg-accent" : "bg-background")}>
+                        <input
+                          autoFocus
+                          value={editingTitle}
+                          onChange={(event) => setEditingTitle(event.target.value)}
+                          onBlur={() => void commitEditing(conversation.conversation_id)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.currentTarget.blur();
+                            } else if (event.key === "Escape") {
+                              cancelEditing();
+                            }
+                          }}
+                          className="w-full bg-transparent text-sm font-medium text-foreground outline-none"
+                        />
+                        <p className="mt-1 text-xs text-muted-foreground">{formatConversationTime(conversation.updated_at)}</p>
+                      </div>
+                    ) : (
+                      <Link
+                        href={href}
+                        onClick={onNavigate}
+                        onDoubleClick={(event) => {
+                          event.preventDefault();
+                          startEditing(conversation);
+                        }}
+                        className={cn(
+                          "block w-full rounded-md py-2 pl-3 pr-24 text-left text-sm transition-colors",
+                          isActive ? "bg-accent" : "hover:bg-accent"
+                        )}
+                      >
+                        <p className="truncate font-medium text-foreground">{conversation.title}</p>
+                        <p className="mt-1 text-xs text-muted-foreground">{formatConversationTime(conversation.updated_at)}</p>
+                      </Link>
                     )}
-                  >
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        startEditing(conversation);
-                      }}
-                      aria-label="Đổi tên hội thoại"
-                      className="flex h-11 w-11 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        void handleDelete(conversation);
-                      }}
-                      aria-label="Xóa hội thoại"
-                      className="flex h-11 w-11 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-red-100 hover:text-red-600"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
+
+                    {!isEditing ? (
+                      <div
+                        className={cn(
+                          "absolute right-0 top-1/2 flex -translate-y-1/2 items-center",
+                          "opacity-0 transition-opacity max-md:opacity-100 group-hover:opacity-100"
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            startEditing(conversation);
+                          }}
+                          aria-label="Đổi tên hội thoại"
+                          className="flex h-11 w-11 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            void handleDelete(conversation);
+                          }}
+                          aria-label="Xóa hội thoại"
+                          className="flex h-11 w-11 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-red-100 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        </>
+      ) : (
+        <div className="flex-1" />
+      )}
 
       <div className="border-t border-border px-5 py-4">
         <p className="truncate text-sm font-medium text-foreground">{userLabel ?? "Sinh viên"}</p>

@@ -204,6 +204,15 @@ export interface QuizStatsV2 {
 
 // Vở ghi cá nhân (requirements.md "Feature - Vở ghi cá nhân + Chat trả lời dựa trên nội dung ghi
 // chú"). This is the storage/CRUD foundation only - NOT yet read by Chat/retrieval.
+// One BLTTHS/BLHS Điều a note names that exists in the corpus (docs/vo-ghi/API-CONTRACT.md 2).
+export interface NoteCitedArticle {
+  document: "BLTTHS" | "BLHS";
+  law_version: string | null;
+  dieu_number: string;
+  dieu_title: string | null;
+  chapter: string | null;
+}
+
 export interface Note {
   id: string;
   title: string | null;
@@ -211,16 +220,63 @@ export interface Note {
   tag: string | null;
   created_at: string;
   updated_at: string;
+  // Vở ghi v2. Optional: a backend from before v2 omits them, and they are null before
+  // migration 0015 (cited_articles also null until the backend has computed it).
+  chapter?: string | null;
+  cited_articles?: NoteCitedArticle[] | null;
+  suggested_chapter?: string | null;
 }
 
 export interface NoteListResponse {
   notes: Note[];
+  // v2 pagination; absent on a pre-v2 backend.
+  has_more?: boolean;
+  next_offset?: number | null;
 }
 
 export interface NoteUpsertRequest {
   title: string | null;
   content: string;
   tag: string | null;
+  // v2: leave it out of a PUT to keep the stored chương; null clears it.
+  chapter?: string | null;
+}
+
+export interface NoteChapter {
+  number: string;
+  title: string;
+  dieu_from: string;
+  dieu_to: string;
+  dieu_count: number;
+}
+
+// GET /api/notes/config.
+export interface NotesConfig {
+  chapters: NoteChapter[];
+  features: { chapters: boolean; note_fields: boolean; ai_history: boolean };
+  limits: { content_max_chars: number; passage_max_chars: number; note_ask_max_chars: number; list_page_max: number };
+}
+
+export interface NoteAnalysis {
+  cited_articles: NoteCitedArticle[] | null;
+  suggested_chapter: string | null;
+}
+
+export interface NoteAiHistoryItem {
+  id: string;
+  note_id: string;
+  scope: "selection" | "note";
+  question: string;
+  answer: string;
+  citations: Citation[];
+  is_fallback: boolean;
+  conversation_id: string | null;
+  created_at: string;
+}
+
+export interface NoteAiHistory {
+  available: boolean;
+  items: NoteAiHistoryItem[];
 }
 
 // ============================================================================

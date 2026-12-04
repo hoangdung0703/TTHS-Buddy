@@ -13,6 +13,7 @@ import {
   openHearing, resetWorld, scrollInfo, settled, sseEvent, world
 } from "./lib.mjs";
 import { runLandingChecks } from "./landing.mjs";
+import { runNotesChecks } from "./notes.mjs";
 import { ASSESSOR_MARK, CHAIR_MARK, DEBATE_NOTE, ORDER_NOTE, PRONOUNCE_MARK, chairDecisionPut, chairState, chairTurn, newChair } from "./chair.mjs";
 
 const SHOTS = process.env.E2E_SHOTS ?? null;
@@ -2805,6 +2806,9 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
     gap.docOverCard <= 120 && gap.docOverViewport <= 0);
   await context.close();
 }
+
+// =============================== Vở ghi ===============================
+await runNotesChecks({ open, shot, waitUntil, consoleMessages });
 
 // =============================== Landing page ===============================
 await runLandingChecks({ open, shot, waitUntil });
