@@ -36,6 +36,7 @@ Bất biến quan trọng của phiên tòa (chi tiết trong THIET-KE): state m
 - Mỗi việc làm trên một nhánh mới từ `origin/main` mới nhất (`git fetch` trước).
 - **Không merge vào main, không push main, không deploy** nếu prompt hiện tại không cho phép rõ ràng. Khi được phép: theo skill `deploy-main`.
 - Không force-push. Không amend commit đã báo cáo. Merge chỉ `--ff-only`.
+- Nếu một lệnh (đặc biệt merge, push, xóa) bị hệ thống phân quyền chặn hoặc người dùng từ chối: DỪNG và báo người dùng, không tự gửi lại lệnh đó hay tìm đường vòng.
 - Trước khi commit: `git status` sạch secret, `.env`, `data/private/`, PDF, ảnh, `.next`.
 - `.gitignore` loại `*.md`. File `.md` mới cần `git add -f`, trừ các file đã có ngoại lệ trong `.gitignore` (README, `frontend.md`, `DEPLOYMENT.md`, `THIET-KE.md`, `API-CONTRACT.md`, `CLAUDE.md`, `.claude/skills/**/SKILL.md`, ...). Các file `.md` đã được theo dõi thì sửa và commit bình thường.
 - Không bao giờ commit `ingestion/raw_documents/` hay `ingestion/chunks*.json` (PDF có bản quyền và văn bản dẫn xuất). Repo không được để public trước khi viết lại lịch sử như README mô tả.
