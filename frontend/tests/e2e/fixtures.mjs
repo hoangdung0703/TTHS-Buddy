@@ -2,11 +2,26 @@
 // place and sentence here is invented for the checks.
 export const FAKE = "11111111-2222-3333-4444-555555555555";
 
+// Matches backend/app/services/trial_state_machine.py STEPS legal_basis.
+const STEP_LEGAL_BASES = [
+  ["300", "288", "289", "290", "291", "292", "293", "297"],
+  ["301", "302", "303", "304", "305"],
+  ["306", "298"],
+  ["307", "308", "309", "310", "311", "312"],
+  ["307", "309", "310", "311", "318"],
+  ["319", "320", "321", "325"],
+  ["320", "322"],
+  ["322", "323"],
+  ["324"],
+  ["326"],
+  ["327", "260", "298", "331", "333"]
+];
+
 export const steps = [
   "Thư ký báo cáo sự có mặt", "Khai mạc phiên tòa", "Công bố cáo trạng", "Hội đồng xét xử xét hỏi",
   "Kiểm sát viên và luật sư xét hỏi", "Kiểm sát viên luận tội", "Luật sư bào chữa", "Tranh luận, đối đáp",
   "Bị cáo nói lời sau cùng", "Nghị án", "Tuyên án"
-].map((title, i) => ({ number: i + 1, title, legal_basis: ["306"] }));
+].map((title, i) => ({ number: i + 1, title, legal_basis: STEP_LEGAL_BASES[i] }));
 
 export const FULL = { BI_CAO: "Trần Đức Hùng", BI_HAI: "Huỳnh Hữu Vinh", NLC_1: "Lý Thị Hoa" };
 export const SHORT = { BI_CAO: "Trần Đức H", BI_HAI: "Huỳnh Hữu V", NLC_1: "Lý Thị H" };
@@ -88,12 +103,27 @@ export const config = (overrides = {}) => ({
   ...overrides
 });
 
+// Matches backend/app/services/trial_procedure_notes.py PROCEDURE_NOTES legal_basis.
+const PROCEDURE_NOTE_BASES = [
+  ["300", "289", "290", "291", "292", "293", "297"],
+  ["301", "302", "303", "304", "305"],
+  ["306", "298"],
+  ["307", "308", "309", "310", "311"],
+  ["307", "309", "310", "311", "318"],
+  ["320", "321", "319", "325"],
+  ["320", "322"],
+  ["322", "323"],
+  ["324"],
+  ["326"],
+  ["327", "331", "333"]
+];
+
 // Fictional procedure note, same shape as state.procedure_note (contract 5.1).
 export const procedureNote = (step, reviewed = false) => ({
   step,
   title: steps[step - 1].title,
   text: `Chú giải mẫu cho bước ${step}: ai nói, nói gì và vì sao, viết để kiểm tra bố cục.`,
-  legal_basis: ["307", "317"],
+  legal_basis: PROCEDURE_NOTE_BASES[step - 1],
   reviewed
 });
 

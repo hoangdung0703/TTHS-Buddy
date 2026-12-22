@@ -15,6 +15,7 @@ import {
 import { runLandingChecks } from "./landing.mjs";
 import { runNoteQuizChecks } from "./noteQuiz.mjs";
 import { runNotesChecks } from "./notes.mjs";
+import { runPolishChecks } from "./polish.mjs";
 import { ASSESSOR_MARK, CHAIR_MARK, DEBATE_NOTE, ORDER_NOTE, PRONOUNCE_MARK, chairDecisionPut, chairState, chairTurn, newChair } from "./chair.mjs";
 
 const SHOTS = process.env.E2E_SHOTS ?? null;
@@ -123,13 +124,13 @@ world.allowedEmails = [USER_A];
 // Signed out, /trial mounts the feature gate before the login redirect: the old code probed here
 // without a token, got the allowlist 404 and kept "disabled" for the whole page life.
 await page.goto(`${BASE}/trial`);
-await page.waitForURL("**/login", { timeout: 15000 });
+await page.waitForURL("**/login?next=%2Ftrial", { timeout: 15000 });
 // Kept: observation window for a probe that must NOT be made without a token.
 await settled(page);
 await page.waitForTimeout(800);
 check("signed out: no HEAD probe without a token", headProbes().length === 0);
 await page.evaluate(() => { window.__e2eSamePage = true; });
-await signIn(page, USER_A);
+await signIn(page, USER_A, "**/trial");
 check("sign-in after a signed-out visit: listed user sees the menu", await menuShows(page));
 check("listed user: exactly one HEAD probe, made with that user's token", headProbes().length === 1 && headProbes()[0].email === USER_A);
 await signOut(page);
@@ -2816,6 +2817,9 @@ await runNoteQuizChecks({ open, shot, waitUntil });
 
 // =============================== Landing page ===============================
 await runLandingChecks({ open, shot, waitUntil });
+
+// =============================== Polish checks ===============================
+await runPolishChecks({ open, shot, waitUntil });
 const badConsoleAfterLanding = consoleMessages.filter((m) => /Uncaught|TypeError/.test(m));
 if (process.env.E2E_DEBUG) badConsoleAfterLanding.forEach((m) => console.log(`  console: ${m.slice(0, 200)}`));
 

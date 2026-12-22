@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { safeNextPath, signInPath } from "../src/lib/authRedirect.ts";
+import { OAUTH_NEXT_STORAGE_KEY, safeNextPath, signInPath } from "../src/lib/authRedirect.ts";
 import { parseArticleQuery, PUBLIC_STATUTES, publicStatuteCode } from "../src/lib/publicLegal.ts";
 import { ROLE_CARDS, roleFromQuery } from "../src/lib/trialRoles.ts";
 
@@ -45,6 +45,7 @@ test("signInPath carries the target page", () => {
   assert.equal(signInPath("/quiz", "/register"), "/register?next=%2Fquiz");
   assert.equal(signInPath("/dashboard"), "/login");
   assert.equal(signInPath("//evil.example"), "/login");
+  assert.ok(!/trial/i.test(OAUTH_NEXT_STORAGE_KEY));
 });
 
 test("roleFromQuery accepts the six role keys only", () => {

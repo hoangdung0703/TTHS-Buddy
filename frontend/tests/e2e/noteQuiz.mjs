@@ -29,10 +29,11 @@ export async function runNoteQuizChecks({ open, shot, waitUntil }) {
     && (await page.getByTestId("note-quiz-section").innerText()).includes(AI_LABEL)
     && (await shows(page.getByTestId("note-quiz-empty"))));
 
-  // Unsaved state: editing existing note locks "Tạo trắc nghiệm" with a clear hint.
+  // Unsaved state: editing existing note with unsaved changes locks "Tạo trắc nghiệm" with a clear hint.
   await page.getByRole("button", { name: "Sửa ghi chú" }).click();
   await page.getByTestId("note-form").waitFor({ timeout: 5000 });
-  check("note-quiz /notes: editing note disables create button with hint",
+  await page.getByTestId("note-form-content").fill(`${world.notes.items[0].content} (đang sửa)`);
+  check("note-quiz /notes: unsaved edit disables create button with hint",
     (await page.getByTestId("note-quiz-create").isDisabled()) && (await shows(page.getByTestId("note-quiz-unsaved-hint"))));
   await page.getByRole("button", { name: "Hủy" }).click();
   await page.getByTestId("note-content").waitFor({ timeout: 5000 });

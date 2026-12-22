@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  additionalFineHint,
   canDecide,
   chairDeliberationOpen,
   chairItemInDeliberation,
@@ -16,6 +17,7 @@ import {
   monthsLabel,
   parseWholeNumber,
   penaltyFrameText,
+  showsAdditionalFine,
   askAddresseesForItem,
   chairItemActionable,
   chairItemLabel,
@@ -617,4 +619,28 @@ test("deliberation room opens after vào phòng nghị án; assessors, decide, p
   assert.equal(chairItemInDeliberation({ key: "vao_nghi_an", kind: "item" }), false);
   const assessor = { key: "y_kien_hoi_tham", label: "l", kind: "invite", required: false, done: false, available: true, template: "t", basis: [], ai_calls: 1, note: null };
   assert.equal(chairItemActionable(assessor, parseChairActions(["invite:y_kien_hoi_tham"])), false);
+});
+
+test("chair additional fine: shown only for guilty + non-fine/non-none penalty + form.additional_fine; decisionBody sends/clears fine_vnd", () => {
+  const form173 = { ...decisionForm, additional_fine: { khoan: "5", min_vnd: 5000000, max_vnd: 50000000 } };
+  const form134 = { ...decisionForm, dieu: "134", additional_fine: null };
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "tu" }, form173), true);
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "cai_tao_khong_giam_giu" }, form173), true);
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "phat_tien" }, form173), false);
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "khong" }, form173), false);
+  assert.equal(showsAdditionalFine({ guilty: false, penalty_type: "tu" }, form173), false);
+  assert.equal(showsAdditionalFine({ guilty: null, penalty_type: "tu" }, form173), false);
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "tu" }, form134), false);
+  assert.equal(showsAdditionalFine({ guilty: true, penalty_type: "tu" }, decisionForm), false);
+
+  assert.match(additionalFineHint(form173.additional_fine, "173"), /Khoản 5 Điều 173 BLHS: 5\.000\.000 – 50\.000\.000 đ/);
+  assert.match(additionalFineHint({ khoan: "5", min_vnd: null, max_vnd: null }, "173"), /Khoản 5 Điều 173 BLHS/);
+
+  const base = { ...decisionFormValues(emptyDecision), guilty: true, penalty_type: "tu", penalty_months: "12", fine_vnd: "10.000.000", reasoning_summary: "r" };
+  assert.equal(decisionBody(base, form173).fine_vnd, 10000000);
+  assert.equal(decisionBody({ ...base, fine_vnd: "" }, form173).fine_vnd, null);
+  assert.equal(decisionBody({ ...base, guilty: false }, form173).fine_vnd, null);
+  assert.equal(decisionBody({ ...base, penalty_type: "khong" }, form173).fine_vnd, null);
+  assert.equal(decisionBody(base, form134).fine_vnd, null);
+  assert.equal(decisionBody({ ...base, penalty_type: "phat_tien" }, form134).fine_vnd, 10000000);
 });

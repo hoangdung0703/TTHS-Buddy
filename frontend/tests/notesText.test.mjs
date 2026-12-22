@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  autoTitle, chapterLabel, chapterLabelFor, citedToCitation, displayTitle, foldForSearch, noteAskLength, noteMatchesQuery, sentenceCase
+  autoTitle, chapterLabel, chapterLabelFor, citedToCitation, displayTitle, foldForSearch, isNoteDraftDirty,
+  NOTE_SORT_OPTIONS, normalizeNoteDraft, noteAskLength, noteMatchesQuery, sentenceCase
 } from "../src/lib/notesText.ts";
 
 test("auto title: first non-empty line, first sentence", () => {
@@ -63,4 +64,12 @@ test("ask length: title + newline + content, content alone without a title", () 
 test("cited article to chip citation", () => {
   assert.deepEqual(citedToCitation({ document: "BLHS", law_version: null, dieu_number: "173", dieu_title: null }),
     { dieu_number: "173", dieu_title: "", law_version: "BLHS" });
+});
+
+test("note sort options and draft dirty detection", () => {
+  assert.deepEqual(NOTE_SORT_OPTIONS.map((o) => o.value), ["updated_at", "created_at", "title"]);
+  const saved = normalizeNoteDraft({ title: " Tạm giữ ", content: "Điều 117 ", tag: " ôn thi ", chapter: "VII" });
+  assert.equal(isNoteDraftDirty({ title: "Tạm giữ", content: "Điều 117", tag: "ôn thi", chapter: "VII" }, saved), false);
+  assert.equal(isNoteDraftDirty({ title: "Tạm giữ", content: "Điều 118", tag: "ôn thi", chapter: "VII" }, saved), true);
+  assert.equal(isNoteDraftDirty({ title: "Tạm giữ", content: "Điều 117", tag: "ôn thi", chapter: "I" }, saved), true);
 });

@@ -72,7 +72,7 @@ const template = (item) => (item.template !== undefined ? item.template : item.k
 // The server-side session. `seq` continues after the fixture transcript. `legacy: true` = a backend
 // from before blocked_reason, catalogue/return_catalogue and final_statement_done (contract 10).
 export function newChair(o = {}) {
-  return { legacy: false, step: 1, version: 20, done: [], questions: 0, remarks: 0, rounds: 0, returned: false, inReturn: false, seq: 200,
+  return { legacy: false, additionalFineMode: "default", step: 1, version: 20, done: [], questions: 0, remarks: 0, rounds: 0, returned: false, inReturn: false, seq: 200,
     draft: null, draftAt: null, assessor: null, decided: false, preview: null, completed: false, slowMs: 0, ...o };
 }
 
@@ -112,7 +112,7 @@ function allowed(c) {
   if (c.completed) return [];
   if (c.step === 1) return ["advance:2"];
   // The route drops "decide" and the assessors' invitation while no clean draft is stored.
-  const clean = c.draft !== null && decisionCheck(c.draft).errors.length === 0;
+  const clean = c.draft !== null && decisionCheck(c.draft, chairDecisionContext(c)).errors.length === 0;
   const avail = items(c).filter((i) => available(c, i) && (clean || !(i.kind === "decide" || i.key === "y_kien_hoi_tham")));
   const out = [];
   const keys = (kind) => avail.filter((i) => i.kind === kind).map((i) => i.key);
@@ -205,25 +205,38 @@ const FRAMES = {
   3: { prison_min_months: 84, prison_max_months: 180, non_custodial_max_months: null, fine_as_main: false },
   4: null
 };
-export const decisionForm = () => ({
-  dieu: "173", charged_khoan: "1", charged_diem: [], khoan: ["1", "2", "3", "4"],
-  diem: { 1: [], 2: ["a", "b", "c", "d"], 3: ["a", "b"], 4: ["a", "b"] }, frames: FRAMES,
-  mitigating_points: { 1: ["b", "i", "s"], 2: [] }, aggravating_points: { 1: ["g", "h"] },
-  penalty_types: ["tu", "cai_tao_khong_giam_giu", "phat_tien", "khong"], facts: ["F1"], exhibits: ["E1"],
-  dispositions: ["tra_lai", "tich_thu_sung_ngan_sach", "tich_thu_tieu_huy", "luu_ho_so"],
-  civil_claim_vnd: 2000000, compensation_vnd: null, reasoning_limits: { min: 200, max: 2000 }
-});
+const ADDITIONAL_FINE_173 = { khoan: "5", min_vnd: 5000000, max_vnd: 50000000 };
+function chairDecisionContext(c = {}) {
+  if (c.additionalFineMode === "none") return { dieu: "134", additionalFine: null };
+  if (c.additionalFineMode === "omit") return { dieu: "173", additionalFine: undefined };
+  return { dieu: "173", additionalFine: ADDITIONAL_FINE_173 };
+}
+export const decisionForm = (c = {}) => {
+  const ctx = chairDecisionContext(c);
+  const base = {
+    dieu: ctx.dieu, charged_khoan: "1", charged_diem: [], khoan: ["1", "2", "3", "4"],
+    diem: { 1: [], 2: ["a", "b", "c", "d"], 3: ["a", "b"], 4: ["a", "b"] }, frames: FRAMES,
+    mitigating_points: { 1: ["b", "i", "s"], 2: [] }, aggravating_points: { 1: ["g", "h"] },
+    penalty_types: ["tu", "cai_tao_khong_giam_giu", "phat_tien", "khong"], facts: ["F1"], exhibits: ["E1"],
+    dispositions: ["tra_lai", "tich_thu_sung_ngan_sach", "tich_thu_tieu_huy", "luu_ho_so"],
+    civil_claim_vnd: 2000000, compensation_vnd: null, reasoning_limits: { min: 200, max: 2000 }
+  };
+  if (ctx.additionalFine !== undefined) {
+    base.additional_fine = ctx.additionalFine;
+  }
+  return base;
+};
 
-// A subset of trial_chair_decision.check_decision for Điều 173, khoản 1 charged, exhibit E1, claim 2.000.000.
-export function decisionCheck(d) {
+// A subset of trial_chair_decision.check_decision for Điều 173 (or 134 when testing no additional fine).
+export function decisionCheck(d, { dieu = "173", additionalFine = ADDITIONAL_FINE_173 } = {}) {
   const errors = [];
   const warnings = [];
   const err = (code, field, message, ...basis) => errors.push({ code, field, message, basis });
   const warn = (code, field, message, ...basis) => warnings.push({ code, field, message, basis });
-  for (const [label, dieu, list] of [["mitigating", "51", d.mitigating], ["aggravating", "52", d.aggravating]]) {
+  for (const [label, art, list] of [["mitigating", "51", d.mitigating], ["aggravating", "52", d.aggravating]]) {
     list.forEach((item, index) => {
       const points = (label === "mitigating" ? decisionForm().mitigating_points : decisionForm().aggravating_points)[item.khoan];
-      if (points === undefined || (points.length > 0 && !points.includes(item.diem))) err("circumstance_unknown", `${label}[${index}]`, `Điểm ${item.diem || "(trống)"} khoản ${item.khoan} Điều ${dieu} ${BLHS} không tồn tại.`, `Điều ${dieu} ${BLHS}`);
+      if (points === undefined || (points.length > 0 && !points.includes(item.diem))) err("circumstance_unknown", `${label}[${index}]`, `Điểm ${item.diem || "(trống)"} khoản ${item.khoan} Điều ${art} ${BLHS} không tồn tại.`, `Điều ${art} ${BLHS}`);
       if (item.fact_ids.length === 0) err("circumstance_no_fact", `${label}[${index}]`, "Mỗi tình tiết phải gắn với ít nhất một sự việc trong hồ sơ.", `khoản 2 Điều 326 ${BLTTHS}`);
     });
   }
@@ -232,7 +245,13 @@ export function decisionCheck(d) {
   if (length < 200 || length > 2000) err("reasoning_length", "reasoning_summary", `Nhận định cần từ 200 đến 2000 ký tự (hiện có ${length}).`, `điểm d khoản 2 Điều 260 ${BLTTHS}`);
   if (!d.exhibits.some((x) => x.evidence_id === "E1")) err("exhibit_missing", "exhibits", "Chưa quyết định xử lý vật chứng: E1.", `điểm e khoản 3 Điều 326 ${BLTTHS}`, `khoản 1 Điều 106 ${BLTTHS}`);
   if (d.exhibits.some((x) => x.disposition.startsWith("tich_thu"))) warn("exhibit_confiscated_property", "exhibits", "Nếu vật chứng là tài sản bị chiếm đoạt thì không tịch thu mà trả lại cho chủ sở hữu hoặc người quản lý hợp pháp.", `khoản 2 Điều 47 ${BLHS}`, `khoản 2, khoản 3 Điều 106 ${BLTTHS}`);
-  if (d.fine_vnd !== null && d.penalty_type !== "phat_tien") err("fine_not_main", "fine_vnd", "Chỉ ghi số tiền phạt khi hình phạt chính là phạt tiền.", `khoản 1 Điều 35 ${BLHS}`);
+  if (d.fine_vnd !== null && d.penalty_type !== "phat_tien") {
+    if (!d.guilty || d.penalty_type === "khong" || additionalFine == null) {
+      err("fine_not_main", "fine_vnd", "Chỉ ghi số tiền phạt khi hình phạt chính là phạt tiền hoặc điều luật có quy định phạt tiền bổ sung.", `khoản 3 Điều 32 ${BLHS}`, `khoản 2 Điều 35 ${BLHS}`);
+    } else if (additionalFine.min_vnd !== null && additionalFine.max_vnd !== null && (d.fine_vnd < additionalFine.min_vnd || d.fine_vnd > additionalFine.max_vnd)) {
+      err("fine_additional_range", "fine_vnd", `Phạt tiền bổ sung phải từ ${additionalFine.min_vnd.toLocaleString("vi-VN")} đến ${additionalFine.max_vnd.toLocaleString("vi-VN")} đồng theo khoản ${additionalFine.khoan} Điều ${dieu} ${BLHS}.`, `khoản ${additionalFine.khoan} Điều ${dieu} ${BLHS}`, `điểm e khoản 2 Điều 32 ${BLHS}`);
+    }
+  }
   const civil = d.civil_amount_vnd ?? 0;
   if (civil > 2000000) warn("civil_over_claim", "civil_amount_vnd", "Số tiền bồi thường lớn hơn số tiền bị hại yêu cầu trong hồ sơ.", `Điều 30 ${BLTTHS}`, `khoản 1 Điều 48 ${BLHS}`);
   if (d.defendant_pays_civil_fee && civil <= 0) warn("civil_fee_without_claim", "defendant_pays_civil_fee", "Không có khoản bồi thường nào được quyết định mà vẫn chọn án phí dân sự.", `khoản 2 Điều 135 ${BLTTHS}`);
@@ -241,12 +260,12 @@ export function decisionCheck(d) {
     if (d.defendant_pays_criminal_fee) err("acquittal_criminal_fee", "defendant_pays_criminal_fee", "Bị cáo không có tội thì không phải chịu án phí hình sự.", `khoản 2 Điều 136 ${BLTTHS}`);
     return { errors, warnings, flags: [] };
   }
-  if (d.dieu !== "173") {
-    err("charge_article", "dieu", `Chỉ được xét xử theo Điều 173 ${BLHS} mà Viện kiểm sát đã truy tố.`, `khoản 1 Điều 298 ${BLTTHS}`);
+  if (d.dieu !== dieu) {
+    err("charge_article", "dieu", `Chỉ được xét xử theo Điều ${dieu} ${BLHS} mà Viện kiểm sát đã truy tố.`, `khoản 1 Điều 298 ${BLTTHS}`);
     return { errors, warnings, flags: [] };
   }
   if (!["1", "2", "3", "4"].includes(d.khoan)) {
-    err("khoan_unknown", "khoan", `Khoản ${d.khoan} Điều 173 ${BLHS} không phải khoản quy định khung hình phạt của tội này.`, `Điều 173 ${BLHS}`);
+    err("khoan_unknown", "khoan", `Khoản ${d.khoan} Điều ${dieu} ${BLHS} không phải khoản quy định khung hình phạt của tội này.`, `Điều ${dieu} ${BLHS}`);
     return { errors, warnings, flags: [] };
   }
   if (Number(d.khoan) > 1) warn("khoan_heavier", "khoan", `Khoản ${d.khoan} nặng hơn khoản 1 mà Viện kiểm sát đã truy tố. Khoản 2 Điều 298 cho phép xét xử theo khoản khác trong cùng điều luật; kiểm tra lại căn cứ.`, `khoản 2 Điều 298 ${BLTTHS}`, `khoản 3 Điều 298 ${BLTTHS}`);
@@ -257,13 +276,13 @@ export function decisionCheck(d) {
   const frame = FRAMES[d.khoan];
   const strong = d.mitigating.filter((m) => m.khoan === "1").length;
   if (d.applies_dieu_54 && strong < 2) err("dieu54_conditions", "applies_dieu_54", "Áp dụng Điều 54 cần ít nhất hai tình tiết giảm nhẹ tại khoản 1 Điều 51.", `khoản 1 Điều 54 ${BLHS}`);
-  if (frame === null) warn("penalty_unchecked", "penalty_type", "Hệ thống chưa kiểm được khung hình phạt của khoản này.", `Điều 173 ${BLHS}`);
+  if (frame === null) warn("penalty_unchecked", "penalty_type", "Hệ thống chưa kiểm được khung hình phạt của khoản này.", `Điều ${dieu} ${BLHS}`);
   const months = d.penalty_months;
   if (d.penalty_type === "tu") {
     if (months === null || months <= 0) err("penalty_months", "penalty_months", "Cần nhập số tháng tù lớn hơn 0.", `khoản 1 Điều 38 ${BLHS}`);
     else {
       if (months < 3 || months > 240) err("prison_general_range", "penalty_months", "Tù có thời hạn từ 03 tháng đến 20 năm.", `khoản 1 Điều 38 ${BLHS}`);
-      if (frame && months > frame.prison_max_months) err("above_frame", "penalty_months", `Mức tù ${months} tháng vượt mức cao nhất của khung (${frame.prison_min_months}-${frame.prison_max_months} tháng tù).`, `Điều 173 ${BLHS}`);
+      if (frame && months > frame.prison_max_months) err("above_frame", "penalty_months", `Mức tù ${months} tháng vượt mức cao nhất của khung (${frame.prison_min_months}-${frame.prison_max_months} tháng tù).`, `Điều ${dieu} ${BLHS}`);
       else if (frame && months < frame.prison_min_months && !d.applies_dieu_54) err("below_frame", "penalty_months", `Mức tù ${months} tháng dưới mức thấp nhất của khung (${frame.prison_min_months}-${frame.prison_max_months} tháng tù) mà không áp dụng Điều 54.`, `khoản 1 Điều 54 ${BLHS}`);
     }
   } else if (d.penalty_type === "cai_tao_khong_giam_giu") {
@@ -285,9 +304,9 @@ export function decisionCheck(d) {
 function decisionView(c) {
   if (c.step < 10) return null;
   return {
-    draft: c.draft, updated_at: c.draftAt, check: c.draft ? decisionCheck(c.draft) : null, locked: c.decided,
+    draft: c.draft, updated_at: c.draftAt, check: c.draft ? decisionCheck(c.draft, chairDecisionContext(c)) : null, locked: c.decided,
     assessor_opinions: c.assessor?.opinions ?? null, assessor_draft_updated_at: c.assessor?.draftAt ?? null, assessor_order_note: ORDER_NOTE,
-    pronouncement_preview: c.preview, form: decisionForm()
+    pronouncement_preview: c.preview, form: decisionForm(c)
   };
 }
 
@@ -368,7 +387,7 @@ export function applyChair(c, body) {
     if (item.key === "y_kien_hoi_tham") {
       // Contract 5.4: comments on the saved draft, kept in state only - never an utterance.
       if (c.draft === null) return { status: 409, code: "trial_decision_missing" };
-      const errors = decisionCheck(c.draft).errors;
+      const errors = decisionCheck(c.draft, chairDecisionContext(c)).errors;
       if (errors.length) return { status: 409, code: "trial_decision_invalid", extra: { errors: errors.map((e) => e.code) } };
       c.assessor = { draftAt: c.draftAt, opinions: [
         { speaker_id: "HOI_THAM_1", speaker_name: participants.HOI_THAM_1.name, agrees: true, text: `${ASSESSOR_MARK} 1: đồng ý với mức hình phạt của bản nháp.` },

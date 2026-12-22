@@ -161,11 +161,11 @@ export async function runNotesChecks({ open, shot, waitUntil, consoleMessages })
   await pick(page, 1);
   await page.getByRole("button", { name: "Sửa ghi chú" }).click();
   await page.getByTestId("note-form").waitFor({ timeout: 5000 });
-  check("notes F5: whole-note check off while editing", await page.getByTestId("notes-ask-whole-note").isDisabled());
   const suggestion = page.getByTestId("note-chapter-suggestion");
   check(`notes F3: suggested chương shown as a hint ("${VII_LABEL}")`, (await shows(suggestion)) && (await suggestion.innerText()).includes(VII_LABEL));
   check("notes F3: suggestion is not applied by itself", (await page.getByLabel("Chương BLTTHS").inputValue()) === "");
   await suggestion.click();
+  check("notes F5: whole-note check off while editing has unsaved changes", await page.getByTestId("notes-ask-whole-note").isDisabled());
   check("notes F3: one tap applies it, hint goes", (await page.getByLabel("Chương BLTTHS").inputValue()) === "VII" && (await suggestion.count()) === 0);
   await page.getByRole("button", { name: "Lưu thay đổi" }).click();
   await waitUntil(() => log("PUT", /^\/api\/notes\/[^/]+$/).length === 1);

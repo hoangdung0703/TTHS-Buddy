@@ -69,13 +69,16 @@ export function seedNotes() {
   return raw.map((note) => {
     const cited = citedArticles(note.title, note.content);
     return { id: newId(), title: note.title, content: note.content, tag: note.tag, chapter: note.chapter, cited_articles: cited,
-      created_at: stamp(note.minute), updated_at: stamp(note.minute) };
+      created_at: stamp(note.minute), updated_at: stamp(note.minute), is_pinned: false, pinned_at: null };
   });
 }
 
-export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQuizAllowedEmails = null } = {}) {
+export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQuizAllowedEmails = null, pinMode = "v2" } = {}) {
   return {
     mode,
+    // "v2" (migration 0018 applied), "no_pin_migration" (503 notes_pin_unavailable on PATCH is_pinned),
+    // "omit_pin" (older v2 backend without is_pinned/pinned_at or PATCH).
+    pinMode,
     // true | false | "omit" (omits features.note_quiz to simulate a pre-B8-1 backend).
     noteQuiz,
     // Optional allowlist of emails when noteQuiz is true (mirrors NOTE_QUIZ_ALLOWED_EMAILS).
@@ -171,9 +174,15 @@ export async function handleNotes(state, { method, path, query, body, email = nu
   const out = (note) => {
     const base = { id: note.id, title: note.title, content: note.content, tag: note.tag, created_at: note.created_at, updated_at: note.updated_at };
     if (!v2) return base;
+    const pinFields =
+      state.pinMode === "omit_pin"
+        ? {}
+        : state.pinMode === "no_pin_migration"
+          ? { is_pinned: false, pinned_at: null }
+          : { is_pinned: Boolean(note.is_pinned), pinned_at: note.pinned_at ?? null };
     return fields
-      ? { ...base, chapter: note.chapter, cited_articles: note.cited_articles, suggested_chapter: suggestChapter(note.cited_articles) }
-      : { ...base, chapter: null, cited_articles: null, suggested_chapter: null };
+      ? { ...base, chapter: note.chapter, cited_articles: note.cited_articles, suggested_chapter: suggestChapter(note.cited_articles), ...pinFields }
+      : { ...base, chapter: null, cited_articles: null, suggested_chapter: null, ...pinFields };
   };
   const quizSummaryOut = (quiz) => ({
     id: quiz.id,
@@ -361,7 +370,40 @@ export async function handleNotes(state, { method, path, query, body, email = nu
 
   if (path === "/api/notes" && method === "GET") {
     if (state.listDelay > 0) await new Promise((resolve) => setTimeout(resolve, state.listDelay));
-    let list = [...state.items].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    const sortParam = query.get("sort") ?? "updated_at";
+    if (v2 && !["updated_at", "created_at", "title"].includes(sortParam)) {
+      return err(422, "validation_error", "Invalid sort");
+    }
+    const compareTitle = (a, b) => {
+      const ta = (a.title ?? "").trim();
+      const tb = (b.title ?? "").trim();
+      if (!ta && !tb) return 0;
+      if (!ta) return 1;
+      if (!tb) return -1;
+      return ta.localeCompare(tb, "vi-VN", { sensitivity: "base" });
+    };
+    const compareSort = (a, b) => {
+      if (v2 && state.pinMode === "v2") {
+        const pa = Boolean(a.is_pinned);
+        const pb = Boolean(b.is_pinned);
+        if (pa !== pb) return pa ? -1 : 1;
+        if (pa && pb) {
+          const pinCmp = (b.pinned_at ?? "").localeCompare(a.pinned_at ?? "");
+          if (pinCmp !== 0) return pinCmp;
+        }
+      }
+      if (!v2 || sortParam === "updated_at") {
+        const cmp = b.updated_at.localeCompare(a.updated_at);
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+      }
+      if (sortParam === "created_at") {
+        const cmp = b.created_at.localeCompare(a.created_at);
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+      }
+      const cmp = compareTitle(a, b);
+      return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+    };
+    let list = [...state.items].sort(compareSort);
     if (!v2) return reply(200, { notes: list.map(out) });
     const q = query.get("q");
     if (q) {
@@ -381,7 +423,7 @@ export async function handleNotes(state, { method, path, query, body, email = nu
     if (v2 && "chapter" in body && !validChapter(body.chapter)) return err(422, "invalid_chapter", "chapter must be one of the numbers in GET /api/notes/config");
     const now = new Date().toISOString();
     const note = { id: newId(), title: body.title ?? null, content: body.content, tag: body.tag ?? null, chapter: fields ? body.chapter ?? null : null,
-      cited_articles: citedArticles(body.title, body.content), created_at: now, updated_at: now };
+      cited_articles: citedArticles(body.title, body.content), created_at: now, updated_at: now, is_pinned: false, pinned_at: null };
     state.items.push(note);
     return reply(201, out(note));
   }
@@ -399,6 +441,30 @@ export async function handleNotes(state, { method, path, query, body, email = nu
         cited_articles: citedArticles(body.title, body.content) });
       // Contract 5: a PUT without `chapter` keeps the stored one.
       if (fields && "chapter" in body) note.chapter = body.chapter;
+      return reply(200, out(note));
+    }
+    if (method === "PATCH") {
+      if (!v2 || state.pinMode === "omit_pin") return replyEmpty(405);
+      if (!body || typeof body !== "object" || Object.keys(body).length === 0) return err(422, "validation_error", "Empty patch");
+      if ("content" in body && body.content === null) return err(422, "validation_error", "Invalid content");
+      if ("is_pinned" in body && typeof body.is_pinned !== "boolean") return err(422, "validation_error", "Invalid is_pinned");
+      if ("chapter" in body && !validChapter(body.chapter)) return err(422, "invalid_chapter", "Invalid chapter");
+      if ("is_pinned" in body && state.pinMode === "no_pin_migration") {
+        return err(503, "notes_pin_unavailable", "Note pinning requires migration 0018");
+      }
+      const hasContentChange = ["title", "content", "tag", "chapter"].some((key) => key in body);
+      if ("is_pinned" in body) {
+        note.is_pinned = body.is_pinned;
+        note.pinned_at = body.is_pinned ? new Date().toISOString() : null;
+      }
+      if (hasContentChange) {
+        if ("title" in body) note.title = body.title ?? null;
+        if ("content" in body) note.content = body.content;
+        if ("tag" in body) note.tag = body.tag ?? null;
+        if (fields && "chapter" in body) note.chapter = body.chapter ?? null;
+        note.updated_at = new Date().toISOString();
+        note.cited_articles = citedArticles(note.title, note.content);
+      }
       return reply(200, out(note));
     }
     if (method === "DELETE") {

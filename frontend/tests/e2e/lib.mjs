@@ -94,7 +94,7 @@ export const baseState = (overrides = {}) => ({
 // `nextId` names the conversation the next question without a conversation_id starts.
 export function baseChat() {
   // recheck: the server's Rule 9 regeneration ran, so a "kiểm lại" status precedes the answer.
-  return { conversations: {}, queries: [], nextId: "e2e-conv-1", recheck: false };
+  return { conversations: {}, queries: [], nextId: "e2e-conv-1", recheck: false, queryDelay: 0 };
 }
 // Status lines of backend/app/services/rag_service.py (STATUS_RETRIEVING, STATUS_CROSS_CHECKING,
 // STATUS_RECHECKING).
@@ -319,6 +319,9 @@ async function handleChat(route, method, path) {
   if (path === "/api/chat/query" && method === "POST") {
     const body = JSON.parse(route.request().postData() ?? "{}");
     chat.queries.push(body);
+    if (chat.queryDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, chat.queryDelay));
+    }
     const id = body.conversation_id ?? chat.nextId;
     const conversation = chat.conversations[id] ?? (chat.conversations[id] = { title: body.question.slice(0, 60), updated_at: NOW(), turns: [] });
     conversation.turns.push({ question: body.question, answer: CHAT_ANSWER, created_at: NOW() });
@@ -460,6 +463,11 @@ async function handleSupabase(route) {
     const { email } = JSON.parse(request.postData() ?? "{}");
     return route.fulfill({ status: 200, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(fakeSession(email)) });
   }
+  if (url.pathname === "/auth/v1/user") {
+    const email = emailFromAuthorization(request.headers().authorization);
+    if (!email) return route.fulfill({ status: 401, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ error: "unauthorized" }) });
+    return route.fulfill({ status: 200, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(fakeSession(email).user) });
+  }
   if (url.pathname === "/auth/v1/logout") {
     return route.fulfill({ status: 204, headers });
   }
@@ -577,12 +585,12 @@ export const scrollInfo = (page) => page.evaluate(() => {
 
 export const noPageOverflow = (page) => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 
-// Signs in through the real login form (fake Supabase answers) and waits for the dashboard.
-export async function signIn(page, email) {
+// Signs in through the real login form (fake Supabase answers) and waits for the expected destination.
+export async function signIn(page, email, expectedUrl = "**/dashboard") {
   await page.fill('input[type="email"]', email);
   await page.fill('input[type="password"]', "e2e-placeholder-password");
   await page.click('button[type="submit"]');
-  await page.waitForURL("**/dashboard", { timeout: 20000 });
+  await page.waitForURL(expectedUrl, { timeout: 20000 });
 }
 
 // Signs out with the top bar button (client-side, no reload) and waits for the login page.
