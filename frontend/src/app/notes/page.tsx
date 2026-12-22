@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, Hash, NotebookPen, Pencil, Plus, Search, Sparkles, Trash2 } from "lucide-react";
+import { ArrowLeft, Hash, NotebookPen, Pencil, Pin, Plus, Search, Sparkles, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -13,10 +13,21 @@ import { NotesAskPanel, type NotesAskPanelHandle, type WholeNoteAsk } from "@/co
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { analyzeNote, ApiError, apiErrorCode, createNote, deleteNote, getNote, getNotes, getNotesConfig, PASSAGE_MAX_CHARS, updateNote } from "@/lib/api";
+import { analyzeNote, ApiError, apiErrorCode, createNote, deleteNote, getNote, getNotes, getNotesConfig, PASSAGE_MAX_CHARS, patchNote, updateNote } from "@/lib/api";
 import { isNoteQuizEnabled } from "@/lib/noteQuiz";
-import { chapterLabel, chapterLabelFor, citedToCitation, displayTitle, noteAskLength, noteMatchesQuery } from "@/lib/notesText";
-import type { Citation, Note, NoteChapter, NoteCitedArticle, NotesConfig, NoteUpsertRequest } from "@/lib/types";
+import {
+  chapterLabel,
+  chapterLabelFor,
+  citedToCitation,
+  displayTitle,
+  isNoteDraftDirty,
+  NOTE_SORT_OPTIONS,
+  normalizeNoteDraft,
+  noteAskLength,
+  noteMatchesQuery,
+  type NoteDraftSnapshot
+} from "@/lib/notesText";
+import type { Citation, Note, NoteChapter, NoteCitedArticle, NotesConfig, NoteSort, NoteUpsertRequest } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface NoteFormState {
@@ -37,6 +48,13 @@ const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
 // Contract 6: analyze unsaved text with a debounce, well under its 60/min limit.
 const ANALYZE_DEBOUNCE_MS = 800;
+// Background autosave debounce while editing an existing note.
+const AUTOSAVE_DEBOUNCE_MS = 2000;
+
+function formatSavedClock(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+}
 
 function formatUpdatedAt(updatedAt: string): string {
   return new Date(updatedAt).toLocaleString("vi-VN", {
@@ -116,16 +134,20 @@ function ChapterSelect({
   );
 }
 
-// Editor for a new note and for an existing one: explicit save, as before v2. editingNoteId=null ->
-// POST, otherwise PUT /api/notes/{id}. With v2 it also picks the chương and shows the Điều the
-// unsaved text names (POST /api/notes/analyze), with the suggested chương as a one-tap hint.
+// Editor for a new note and for an existing one. editingNoteId=null -> explicit POST on submit;
+// editingNoteId!==null -> debounced 2s background autosave (PUT) without leaving edit mode, plus
+// manual submit to save immediately and close. With v2 it also picks the chương and shows the Điều
+// the unsaved text names (POST /api/notes/analyze), skipping redundant calls when autosave already
+// returned fresh cited_articles.
 function NoteForm({
   editingNoteId,
   initial,
   initialCited,
   capabilities,
   onCancel,
-  onSaved
+  onSaved,
+  onAutoSaved,
+  onUnsavedChange
 }: {
   editingNoteId: string | null;
   initial: NoteFormState;
@@ -133,9 +155,13 @@ function NoteForm({
   capabilities: Capabilities;
   onCancel: () => void;
   onSaved: (note: Note) => void;
+  onAutoSaved?: (note: Note) => void;
+  onUnsavedChange?: (unsaved: boolean) => void;
 }) {
   const [form, setForm] = useState<NoteFormState>(initial);
+  const [lastSaved, setLastSaved] = useState<NoteDraftSnapshot>(() => normalizeNoteDraft(initial));
   const [saving, setSaving] = useState(false);
+  const [savedAt, setSavedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState(initialCited);
   const config = capabilities.kind === "v2" ? capabilities.config : null;
@@ -145,24 +171,58 @@ function NoteForm({
   const canAnalyze = config !== null && config.features.chapters;
   const contentMax = config?.limits.content_max_chars ?? 20000;
 
+  const mountedRef = useRef(true);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const failedAutosaveKeyRef = useRef<string | null>(null);
+  const lastAnalyzedKeyRef = useRef<string>(`${initial.title.trim()}\0${initial.content.trim()}`);
+  const onAutoSavedRef = useRef(onAutoSaved);
+  onAutoSavedRef.current = onAutoSaved;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const dirty = editingNoteId === null ? true : isNoteDraftDirty(form, lastSaved);
+
+  function patchForm(patch: Partial<NoteFormState>): void {
+    const next = { ...form, ...patch };
+    setForm(next);
+    onUnsavedChange?.(editingNoteId === null || isNoteDraftDirty(next, lastSaved) || saving);
+  }
+
+  useEffect(() => {
+    onUnsavedChange?.(editingNoteId === null || dirty || saving);
+  }, [editingNoteId, dirty, saving, onUnsavedChange]);
+
   useEffect(() => {
     if (!canAnalyze) {
       return;
     }
     const content = form.content.trim();
     if (content.length === 0) {
+      lastAnalyzedKeyRef.current = "";
       setAnalysis({ cited_articles: [], suggested_chapter: null });
       return;
     }
-    if (content === initial.content.trim() && form.title.trim() === initial.title.trim()) {
-      setAnalysis(initialCited);
+    const analyzeKey = `${form.title.trim()}\0${content}`;
+    if (analyzeKey === lastAnalyzedKeyRef.current) {
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
       analyzeNote(form.title.trim() || null, content)
         .then((result) => {
-          if (!cancelled) setAnalysis(result);
+          if (!cancelled) {
+            lastAnalyzedKeyRef.current = analyzeKey;
+            setAnalysis(result);
+          }
         })
         .catch(() => {
           // Only a hint: keep what is on screen.
@@ -172,47 +232,138 @@ function NoteForm({
       cancelled = true;
       window.clearTimeout(timer);
     };
-    // initial/initialCited are fixed for the life of the form (it is keyed by note).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.content, form.title, canAnalyze]);
+
+  const buildPayload = useCallback(
+    (snapshot: NoteDraftSnapshot): NoteUpsertRequest => {
+      const payload: NoteUpsertRequest = {
+        title: snapshot.title || null,
+        content: snapshot.content,
+        tag: snapshot.tag || null
+      };
+      // Without the picker the field is left out, so a PUT keeps the stored chương (contract 5).
+      if (chapterEnabled) {
+        payload.chapter = snapshot.chapter || null;
+      }
+      return payload;
+    },
+    [chapterEnabled]
+  );
+
+  // Background 2s debounced autosave while editing an existing note.
+  useEffect(() => {
+    if (editingNoteId === null || !dirty || saving) {
+      return;
+    }
+    const snapshot = normalizeNoteDraft(form);
+    if (snapshot.content.length === 0) {
+      return;
+    }
+    const snapshotKey = JSON.stringify(snapshot);
+    if (failedAutosaveKeyRef.current === snapshotKey) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      setSaving(true);
+      setError(null);
+      updateNote(editingNoteId, buildPayload(snapshot))
+        .then((saved) => {
+          if (!mountedRef.current) return;
+          failedAutosaveKeyRef.current = null;
+          setLastSaved(snapshot);
+          setSavedAt(saved.updated_at);
+          // Mark the saved title+content as analyzed so the analyze effect does not fire a duplicate POST.
+          if (saved.cited_articles !== undefined || saved.suggested_chapter !== undefined) {
+            lastAnalyzedKeyRef.current = `${snapshot.title}\0${snapshot.content}`;
+            setAnalysis({
+              cited_articles: saved.cited_articles ?? null,
+              suggested_chapter: saved.suggested_chapter ?? null
+            });
+          }
+          onAutoSavedRef.current?.(saved);
+        })
+        .catch((saveError) => {
+          if (!mountedRef.current) return;
+          failedAutosaveKeyRef.current = snapshotKey;
+          setError(
+            apiErrorCode(saveError) === "invalid_chapter"
+              ? "Chương đã chọn không còn trong danh mục. Bạn chọn lại chương nhé."
+              : "Không tự lưu được ghi chú. Bạn có thể bấm Lưu thay đổi để thử lại."
+          );
+        })
+        .finally(() => {
+          if (mountedRef.current) {
+            setSaving(false);
+          }
+        });
+    }, AUTOSAVE_DEBOUNCE_MS);
+    autosaveTimerRef.current = timer;
+
+    return () => {
+      window.clearTimeout(timer);
+      if (autosaveTimerRef.current === timer) {
+        autosaveTimerRef.current = null;
+      }
+    };
+  }, [editingNoteId, dirty, saving, form, buildPayload]);
 
   async function handleSubmit(event: React.FormEvent): Promise<void> {
     event.preventDefault();
-    const content = form.content.trim();
-    if (content.length === 0) {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const snapshot = normalizeNoteDraft(form);
+    if (snapshot.content.length === 0) {
       setError("Nội dung ghi chú không được để trống.");
       return;
     }
 
     setSaving(true);
     setError(null);
+    failedAutosaveKeyRef.current = null;
 
-    const payload: NoteUpsertRequest = {
-      title: form.title.trim() || null,
-      content,
-      tag: form.tag.trim() || null
-    };
-    // Without the picker the field is left out, so a PUT keeps the stored chương (contract 5).
-    if (chapterEnabled) {
-      payload.chapter = form.chapter || null;
-    }
+    const payload = buildPayload(snapshot);
 
     try {
       const saved = editingNoteId !== null ? await updateNote(editingNoteId, payload) : await createNote(payload);
+      if (mountedRef.current) {
+        setLastSaved(snapshot);
+        setSavedAt(saved.updated_at);
+      }
       onSaved(saved);
     } catch (saveError) {
-      setError(
-        apiErrorCode(saveError) === "invalid_chapter"
-          ? "Chương đã chọn không còn trong danh mục. Bạn chọn lại chương nhé."
-          : "Không lưu được ghi chú. Vui lòng thử lại."
-      );
+      if (mountedRef.current) {
+        setError(
+          apiErrorCode(saveError) === "invalid_chapter"
+            ? "Chương đã chọn không còn trong danh mục. Bạn chọn lại chương nhé."
+            : "Không lưu được ghi chú. Vui lòng thử lại."
+        );
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   }
 
   const suggested = analysis.suggested_chapter;
   const suggestedChapter = suggested ? chapters.find((chapter) => chapter.number === suggested) : undefined;
+  const savedTimeText = savedAt ? formatSavedClock(savedAt) : "";
+  const autosaveStatus =
+    editingNoteId === null
+      ? null
+      : saving
+        ? "Đang lưu..."
+        : error !== null
+          ? "Chưa lưu được"
+          : dirty
+            ? "Chưa lưu thay đổi..."
+            : savedTimeText
+              ? `Đã tự lưu lúc ${savedTimeText}`
+              : "Đã đồng bộ";
 
   return (
     <form
@@ -222,14 +373,14 @@ function NoteForm({
     >
       <Input
         value={form.title}
-        onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))}
+        onChange={(event) => patchForm({ title: event.target.value })}
         placeholder="Tiêu đề (không bắt buộc)"
         aria-label="Tiêu đề"
         maxLength={200}
       />
       <Input
         value={form.tag}
-        onChange={(event) => setForm((current) => ({ ...current, tag: event.target.value }))}
+        onChange={(event) => patchForm({ tag: event.target.value })}
         placeholder="Chủ đề / tag (không bắt buộc, ví dụ: Điều 60, Bắt người)"
         aria-label="Chủ đề"
         maxLength={100}
@@ -242,7 +393,7 @@ function NoteForm({
           <ChapterSelect
             id="note-chapter"
             value={form.chapter}
-            onChange={(chapter) => setForm((current) => ({ ...current, chapter }))}
+            onChange={(chapter) => patchForm({ chapter })}
             chapters={chapters}
             includeAll={false}
           />
@@ -250,7 +401,7 @@ function NoteForm({
             <button
               type="button"
               data-testid="note-chapter-suggestion"
-              onClick={() => setForm((current) => ({ ...current, chapter: suggestedChapter.number }))}
+              onClick={() => patchForm({ chapter: suggestedChapter.number })}
               className="flex min-h-11 items-center gap-1.5 self-start rounded-full border border-dashed border-primary/30 px-3 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
@@ -263,7 +414,7 @@ function NoteForm({
       ) : null}
       <Textarea
         value={form.content}
-        onChange={(event) => setForm((current) => ({ ...current, content: event.target.value }))}
+        onChange={(event) => patchForm({ content: event.target.value })}
         placeholder="Nội dung ghi chú..."
         aria-label="Nội dung ghi chú"
         data-testid="note-form-content"
@@ -274,14 +425,27 @@ function NoteForm({
       {analysis.cited_articles && analysis.cited_articles.length > 0 ? (
         <CitedArticles articles={analysis.cited_articles} testId="note-form-cited" />
       ) : null}
-      {error ? <p className="text-sm text-red-600">{error}</p> : null}
-      <div className="flex items-center gap-2">
-        <Button type="submit" size="sm" disabled={saving}>
-          {saving ? "Đang lưu..." : editingNoteId !== null ? "Lưu thay đổi" : "Thêm ghi chú"}
-        </Button>
-        <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={saving}>
-          Hủy
-        </Button>
+      {error ? <p data-testid="note-form-error" className="text-sm text-red-600">{error}</p> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Button type="submit" size="sm" disabled={saving}>
+            {saving ? "Đang lưu..." : editingNoteId !== null ? "Lưu thay đổi" : "Thêm ghi chú"}
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={saving}>
+            Hủy
+          </Button>
+        </div>
+        {autosaveStatus !== null ? (
+          <span
+            role="status"
+            aria-live="polite"
+            data-testid="note-autosave-status"
+            data-state={saving ? "saving" : error ? "error" : dirty ? "dirty" : "saved"}
+            className={cn("text-xs", error ? "text-red-600" : "text-muted-foreground")}
+          >
+            {autosaveStatus}
+          </span>
+        ) : null}
       </div>
     </form>
   );
@@ -291,21 +455,34 @@ function NoteForm({
 function NoteView({
   note,
   chapters,
+  pinEnabled,
+  pinning,
+  onTogglePin,
   onEdit,
   onDelete
 }: {
   note: Note;
   chapters: NoteChapter[];
+  pinEnabled: boolean;
+  pinning: boolean;
+  onTogglePin: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
   const title = displayTitle(note);
+  const isPinned = note.is_pinned === true;
   return (
     <div className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-border bg-card p-5 shadow-sm">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 flex-col gap-1.5">
-          {note.chapter || note.tag ? (
+          {note.chapter || note.tag || isPinned ? (
             <div className="flex flex-wrap gap-1.5">
+              {isPinned ? (
+                <span data-testid="note-pinned-badge" className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-[0.7rem] font-medium text-primary">
+                  <Pin className="h-3 w-3 fill-current" aria-hidden="true" />
+                  Đã ghim
+                </span>
+              ) : null}
               {note.chapter ? (
                 <span data-testid="note-chapter" className="inline-flex max-w-full items-center break-words rounded-full border border-primary/15 bg-primary/[0.06] px-2 py-0.5 text-[0.7rem] font-medium text-foreground/80">
                   {chapterLabelFor(note.chapter, chapters)}
@@ -330,6 +507,26 @@ function NoteView({
           </h2>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {pinEnabled ? (
+            <button
+              type="button"
+              onClick={onTogglePin}
+              disabled={pinning}
+              data-testid="note-pin-toggle"
+              data-pinned={isPinned ? "true" : "false"}
+              aria-label={isPinned ? "Bỏ ghim ghi chú" : "Ghim ghi chú"}
+              aria-pressed={isPinned}
+              title={isPinned ? "Bỏ ghim" : "Ghim lên đầu"}
+              className={cn(
+                "flex h-11 w-11 items-center justify-center rounded-md transition-colors disabled:opacity-50",
+                isPinned
+                  ? "bg-primary/10 text-primary hover:bg-primary/20"
+                  : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              )}
+            >
+              <Pin className={cn("h-4 w-4", isPinned && "fill-current")} />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onEdit}
@@ -357,20 +554,38 @@ function NoteView({
   );
 }
 
-function NoteListItem({ note, active, href, onPick }: { note: Note; active: boolean; href: string; onPick: () => void }) {
+function NoteListItem({
+  note,
+  active,
+  href,
+  pinEnabled,
+  pinning,
+  onTogglePin,
+  onPick
+}: {
+  note: Note;
+  active: boolean;
+  href: string;
+  pinEnabled: boolean;
+  pinning: boolean;
+  onTogglePin: () => void;
+  onPick: () => void;
+}) {
   const title = displayTitle(note);
   const citedCount = note.cited_articles?.length ?? 0;
+  const isPinned = note.is_pinned === true;
   return (
-    <li>
+    <li className="flex min-w-0 items-stretch gap-1">
       <Link
         href={href}
         scroll={false}
         onClick={onPick}
         data-testid="note-list-item"
         data-note-id={note.id}
+        data-pinned={isPinned ? "true" : "false"}
         aria-current={active ? "page" : undefined}
         className={cn(
-          "flex min-h-11 min-w-0 flex-col gap-1 rounded-lg border px-3 py-2.5 transition-colors",
+          "flex min-h-11 min-w-0 flex-1 flex-col gap-1 rounded-lg border px-3 py-2.5 transition-colors",
           active ? "border-primary/25 bg-card shadow-sm" : "border-transparent hover:bg-card/70"
         )}
       >
@@ -382,6 +597,12 @@ function NoteListItem({ note, active, href, onPick }: { note: Note; active: bool
           {title.text}
         </span>
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.7rem] text-muted-foreground">
+          {isPinned ? (
+            <span data-testid="note-list-pinned" className="inline-flex items-center gap-0.5 font-medium text-primary">
+              <Pin className="h-3 w-3 fill-current" aria-hidden="true" />
+              Ghim
+            </span>
+          ) : null}
           {note.chapter ? (
             <span data-testid="note-list-chapter" className="rounded-full border border-primary/15 px-1.5 py-px font-medium text-foreground/70">
               Ch. {note.chapter}
@@ -396,6 +617,25 @@ function NoteListItem({ note, active, href, onPick }: { note: Note; active: bool
           ) : null}
         </span>
       </Link>
+      {pinEnabled ? (
+        <button
+          type="button"
+          data-testid="note-list-pin"
+          data-note-id={note.id}
+          data-pinned={isPinned ? "true" : "false"}
+          aria-label={isPinned ? `Bỏ ghim ${title.text}` : `Ghim ${title.text}`}
+          aria-pressed={isPinned}
+          title={isPinned ? "Bỏ ghim" : "Ghim lên đầu"}
+          disabled={pinning}
+          onClick={onTogglePin}
+          className={cn(
+            "flex h-11 w-9 shrink-0 items-center justify-center self-center rounded-md transition-colors disabled:opacity-50",
+            isPinned ? "text-primary hover:bg-primary/10" : "text-muted-foreground/60 hover:bg-card/80 hover:text-foreground"
+          )}
+        >
+          <Pin className={cn("h-3.5 w-3.5", isPinned && "fill-current")} />
+        </button>
+      ) : null}
     </li>
   );
 }
@@ -464,8 +704,12 @@ function NotesWorkspace() {
   const [queryInput, setQueryInput] = useState("");
   const [query, setQuery] = useState("");
   const [chapterFilter, setChapterFilter] = useState("");
+  const [sort, setSort] = useState<NoteSort>("updated_at");
+  const [pinningIds, setPinningIds] = useState<Record<string, boolean>>({});
+  const [pinError, setPinError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [editorUnsaved, setEditorUnsaved] = useState(false);
   const [detail, setDetail] = useState<DetailState>({ status: "idle" });
   const listRequestRef = useRef(0);
   const deletedIdsRef = useRef(new Set<string>());
@@ -478,6 +722,7 @@ function NotesWorkspace() {
   const config = capabilities.kind === "v2" ? capabilities.config : null;
   const chapters = useMemo(() => (config?.features.chapters ? config.chapters : []), [config]);
   const chapterFilterEnabled = config !== null && config.features.note_fields && chapters.length > 0;
+  const pinAndSortEnabled = capabilities.kind === "v2";
   const noteQuizEnabled = isNoteQuizEnabled(config);
 
   useEffect(() => {
@@ -491,21 +736,36 @@ function NotesWorkspace() {
     return () => window.clearTimeout(timer);
   }, [queryInput]);
 
+  const fetchNotesList = useCallback(
+    (showSkeleton: boolean): void => {
+      const requestId = ++listRequestRef.current;
+      setLoadError(false);
+      if (showSkeleton) {
+        setNotes(null);
+      }
+      getNotes({ q: query || undefined, chapter: chapterFilter || undefined, sort, limit: PAGE_SIZE })
+        .then((response) => {
+          if (requestId !== listRequestRef.current) return;
+          setNotes(response.notes);
+          setHasMore(response.has_more === true);
+          setNextOffset(response.next_offset ?? null);
+        })
+        .catch(() => {
+          if (requestId === listRequestRef.current && showSkeleton) {
+            setLoadError(true);
+          }
+        });
+    },
+    [query, chapterFilter, sort]
+  );
+
   const loadNotes = useCallback((): void => {
-    const requestId = ++listRequestRef.current;
-    setLoadError(false);
-    setNotes(null);
-    getNotes({ q: query || undefined, chapter: chapterFilter || undefined, limit: PAGE_SIZE })
-      .then((response) => {
-        if (requestId !== listRequestRef.current) return;
-        setNotes(response.notes);
-        setHasMore(response.has_more === true);
-        setNextOffset(response.next_offset ?? null);
-      })
-      .catch(() => {
-        if (requestId === listRequestRef.current) setLoadError(true);
-      });
-  }, [query, chapterFilter]);
+    fetchNotesList(true);
+  }, [fetchNotesList]);
+
+  const refreshNotesList = useCallback((): void => {
+    fetchNotesList(false);
+  }, [fetchNotesList]);
 
   useEffect(() => {
     loadNotes();
@@ -516,7 +776,7 @@ function NotesWorkspace() {
     const requestId = listRequestRef.current;
     setLoadingMore(true);
     try {
-      const response = await getNotes({ q: query || undefined, chapter: chapterFilter || undefined, limit: PAGE_SIZE, offset: nextOffset });
+      const response = await getNotes({ q: query || undefined, chapter: chapterFilter || undefined, sort, limit: PAGE_SIZE, offset: nextOffset });
       if (requestId !== listRequestRef.current) return;
       setNotes((current) => {
         const known = new Set((current ?? []).map((note) => note.id));
@@ -544,6 +804,7 @@ function NotesWorkspace() {
   // filter that hides it, or a list that is still loading).
   useEffect(() => {
     setIsEditing(false);
+    setEditorUnsaved(false);
     if (selectedId === null) {
       setDetail({ status: "idle" });
       return;
@@ -609,20 +870,69 @@ function NotesWorkspace() {
     }
   }
 
-  function upsertInList(note: Note): void {
-    setNotes((current) => [note, ...(current ?? []).filter((item) => item.id !== note.id)]);
+  const filtering = query.length > 0 || chapterFilter.length > 0;
+
+  function syncSavedNote(note: Note, allowOptimisticInsert: boolean): void {
     setDetail({ status: "ready", note });
+    const hasPinned = (notes ?? []).some((item) => item.is_pinned === true) || note.is_pinned === true;
+    if (!filtering && sort === "updated_at" && !hasPinned) {
+      if (allowOptimisticInsert) {
+        setNotes((current) => [note, ...(current ?? []).filter((item) => item.id !== note.id)]);
+      } else {
+        setNotes((current) => (current ? current.map((item) => (item.id === note.id ? note : item)) : current));
+      }
+      refreshNotesList();
+      return;
+    }
+    // When a filter, pin order or custom sort is active, never force-insert at the top; refresh
+    // from the server so the list stays strictly consistent with the active query/filter/sort.
+    setNotes((current) => (current ? current.map((item) => (item.id === note.id ? note : item)) : current));
+    refreshNotesList();
   }
 
   function handleCreated(note: Note): void {
-    upsertInList(note);
+    syncSavedNote(note, true);
     setIsCreating(false);
     goToNote(note.id);
   }
 
   function handleUpdated(note: Note): void {
-    upsertInList(note);
+    syncSavedNote(note, true);
     setIsEditing(false);
+    setEditorUnsaved(false);
+  }
+
+  function handleAutoSaved(note: Note): void {
+    syncSavedNote(note, false);
+  }
+
+  async function handleTogglePin(note: Note): Promise<void> {
+    if (pinningIds[note.id]) {
+      return;
+    }
+    setPinError(null);
+    setPinningIds((current) => ({ ...current, [note.id]: true }));
+    try {
+      const updated = await patchNote(note.id, { is_pinned: !note.is_pinned });
+      if (selectedNote?.id === updated.id) {
+        setDetail({ status: "ready", note: updated });
+      }
+      setNotes((current) => (current ? current.map((item) => (item.id === updated.id ? updated : item)) : current));
+      refreshNotesList();
+    } catch (error) {
+      const code = apiErrorCode(error);
+      if (code === "notes_pin_unavailable" || (error instanceof ApiError && [404, 405].includes(error.status))) {
+        setPinError("Tính năng ghim ghi chú tạm thời chưa sẵn sàng (cần cập nhật dữ liệu máy chủ).");
+      } else {
+        setPinError("Không cập nhật được trạng thái ghim. Vui lòng thử lại.");
+      }
+    } finally {
+      setPinningIds((current) => {
+        const next = { ...current };
+        delete next[note.id];
+        return next;
+      });
+    }
   }
 
   async function handleDelete(note: Note): Promise<void> {
@@ -647,6 +957,7 @@ function NotesWorkspace() {
 
   function startCreating(): void {
     setIsEditing(false);
+    setEditorUnsaved(false);
     setIsCreating(true);
     if (selectedId !== null) {
       pushedRef.current = false;
@@ -655,13 +966,13 @@ function NotesWorkspace() {
   }
 
   const showDetail = selectedId !== null || isCreating;
-  const filtering = query.length > 0 || chapterFilter.length > 0;
+  const hasUnsavedChanges = isCreating || (isEditing && editorUnsaved);
 
   const wholeNote: WholeNoteAsk | null =
     capabilities.kind === "v2" && selectedNote !== null && !isCreating
       ? {
-          enabled: !isEditing,
-          disabledReason: isEditing ? "Lưu ghi chú trước khi đối chiếu cả ghi chú." : null,
+          enabled: !hasUnsavedChanges,
+          disabledReason: hasUnsavedChanges ? "Đang chờ lưu thay đổi trước khi đối chiếu cả ghi chú." : null,
           length: noteAskLength(selectedNote),
           maxChars: config?.limits.note_ask_max_chars ?? PASSAGE_MAX_CHARS
         }
@@ -706,7 +1017,40 @@ function NotesWorkspace() {
                 ariaLabel="Lọc theo chương"
               />
             ) : null}
+            {pinAndSortEnabled ? (
+              <select
+                aria-label="Sắp xếp ghi chú"
+                data-testid="notes-sort"
+                value={sort}
+                onChange={(event) => setSort(event.target.value as NoteSort)}
+                className="h-10 w-full min-w-0 rounded-md border border-border bg-background px-2 text-sm text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                {NOTE_SORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    Sắp xếp: {option.label}
+                  </option>
+                ))}
+              </select>
+            ) : null}
           </div>
+
+          {pinError ? (
+            <div
+              role="alert"
+              data-testid="notes-pin-error"
+              className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+            >
+              <span className="min-w-0 flex-1 break-words">{pinError}</span>
+              <button
+                type="button"
+                onClick={() => setPinError(null)}
+                aria-label="Đóng thông báo ghim"
+                className="shrink-0 text-xs font-medium underline underline-offset-2"
+              >
+                Đóng
+              </button>
+            </div>
+          ) : null}
 
           {loadError ? (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -746,6 +1090,9 @@ function NotesWorkspace() {
                   note={note}
                   active={note.id === selectedId}
                   href={hrefFor(note.id)}
+                  pinEnabled={pinAndSortEnabled}
+                  pinning={Boolean(pinningIds[note.id])}
+                  onTogglePin={() => void handleTogglePin(note)}
                   onPick={() => {
                     pushedRef.current = true;
                   }}
@@ -777,6 +1124,23 @@ function NotesWorkspace() {
 
           <div className="grid min-w-0 grid-cols-1 gap-6 2xl:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
             <div data-testid="notes-note-column" className="flex min-w-0 flex-col gap-6">
+              {pinError ? (
+                <div
+                  role="alert"
+                  data-testid="notes-detail-pin-error"
+                  className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 lg:hidden"
+                >
+                  <span className="min-w-0 flex-1 break-words">{pinError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPinError(null)}
+                    aria-label="Đóng thông báo ghim"
+                    className="shrink-0 text-xs font-medium underline underline-offset-2"
+                  >
+                    Đóng
+                  </button>
+                </div>
+              ) : null}
               <div ref={noteColumnRef} className="min-w-0">
                 {isCreating ? (
                   <NoteForm
@@ -804,14 +1168,25 @@ function NotesWorkspace() {
                         suggested_chapter: selectedNote.suggested_chapter ?? null
                       }}
                       capabilities={capabilities}
-                      onCancel={() => setIsEditing(false)}
+                      onCancel={() => {
+                        setIsEditing(false);
+                        setEditorUnsaved(false);
+                      }}
                       onSaved={handleUpdated}
+                      onAutoSaved={handleAutoSaved}
+                      onUnsavedChange={setEditorUnsaved}
                     />
                   ) : (
                     <NoteView
                       note={selectedNote}
                       chapters={chapters}
-                      onEdit={() => setIsEditing(true)}
+                      pinEnabled={pinAndSortEnabled}
+                      pinning={Boolean(pinningIds[selectedNote.id])}
+                      onTogglePin={() => void handleTogglePin(selectedNote)}
+                      onEdit={() => {
+                        setEditorUnsaved(false);
+                        setIsEditing(true);
+                      }}
                       onDelete={() => void handleDelete(selectedNote)}
                     />
                   )
@@ -834,12 +1209,12 @@ function NotesWorkspace() {
               {noteQuizEnabled && (isCreating || selectedNote !== null) ? (
                 <NoteQuizSection
                   noteId={isCreating ? null : selectedNote?.id ?? null}
-                  unsaved={isCreating || isEditing}
+                  unsaved={hasUnsavedChanges}
                   unsavedReason={
                     isCreating
                       ? "Lưu ghi chú trước khi tạo câu hỏi ôn tập."
-                      : isEditing
-                        ? "Lưu thay đổi trước khi tạo bộ câu hỏi mới."
+                      : hasUnsavedChanges
+                        ? "Đang chờ lưu thay đổi trước khi tạo bộ câu hỏi mới."
                         : null
                   }
                 />

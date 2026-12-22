@@ -213,6 +213,8 @@ export interface NoteCitedArticle {
   chapter: string | null;
 }
 
+export type NoteSort = "updated_at" | "created_at" | "title";
+
 export interface Note {
   id: string;
   title: string | null;
@@ -225,6 +227,9 @@ export interface Note {
   chapter?: string | null;
   cited_articles?: NoteCitedArticle[] | null;
   suggested_chapter?: string | null;
+  // Migration 0018: pin state. Optional for backward compatibility with an older backend.
+  is_pinned?: boolean;
+  pinned_at?: string | null;
 }
 
 export interface NoteListResponse {
@@ -240,6 +245,14 @@ export interface NoteUpsertRequest {
   tag: string | null;
   // v2: leave it out of a PUT to keep the stored chương; null clears it.
   chapter?: string | null;
+}
+
+export interface NotePatchRequest {
+  title?: string | null;
+  content?: string;
+  tag?: string | null;
+  chapter?: string | null;
+  is_pinned?: boolean;
 }
 
 export interface NoteChapter {
@@ -472,6 +485,12 @@ export interface TrialPenaltyFrame {
   fine_as_main: boolean;
 }
 
+export interface TrialAdditionalFine {
+  khoan: string;
+  min_vnd: number | null;
+  max_vnd: number | null;
+}
+
 export interface TrialDecisionForm {
   dieu: string;
   charged_khoan: string;
@@ -481,6 +500,9 @@ export interface TrialDecisionForm {
   diem: Record<string, string[]>;
   // null = the system could not read the frame of that khoản.
   frames: Record<string, TrialPenaltyFrame | null>;
+  // Optional additional fine metadata (e.g. khoản 5 Điều 171/173/174 BLHS); null for Điều 134,
+  // undefined on an older backend that does not send this field yet.
+  additional_fine?: TrialAdditionalFine | null;
   // Điều 51 khoản 1-2 / Điều 52 khoản 1: the điểm of each khoản ([] = no điểm).
   mitigating_points: Record<string, string[]>;
   aggravating_points: Record<string, string[]>;

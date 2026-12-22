@@ -92,7 +92,7 @@ export function TrialRecordView({ sessionId }: { sessionId: string }) {
   }
 
   return (
-    <div className={cn("mx-auto px-4 py-8 sm:px-6 print:max-w-none print:p-0", composing ? "max-w-7xl" : "max-w-3xl")}>
+    <div className={cn("mx-auto px-4 py-5 sm:px-6 sm:py-8 print:max-w-none print:p-0", composing ? "max-w-7xl" : "max-w-3xl")}>
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3 print:hidden">
         <Button asChild variant="ghost" size="sm">
           <Link href={`/trial/${sessionId}`}>
@@ -196,7 +196,7 @@ export function TrialRecordView({ sessionId }: { sessionId: string }) {
       ) : text !== null ? (
         <article
           data-testid="trial-record"
-          className="rounded-xl border border-border bg-white px-5 py-8 text-[0.95rem] leading-relaxed text-foreground shadow-sm sm:px-10 print:rounded-none print:border-0 print:p-0 print:text-[11.5pt] print:leading-normal print:text-black print:shadow-none"
+          className="rounded-xl border border-border bg-white px-4 py-6 text-[0.95rem] leading-relaxed text-foreground shadow-sm sm:px-10 sm:py-8 print:rounded-none print:border-0 print:p-0 print:text-[11.5pt] print:leading-normal print:text-black print:shadow-none"
         >
           {shownRecord !== null ? <RecordDocument record={shownRecord} /> : <TrialText text={text} />}
         </article>

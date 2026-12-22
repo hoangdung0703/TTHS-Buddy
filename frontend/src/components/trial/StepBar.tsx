@@ -45,14 +45,17 @@ export function StepBar({ steps, currentStep, completed, currentLabel }: { steps
               {index > 0 ? (
                 <span
                   aria-hidden="true"
-                  className={cn("absolute right-1/2 top-3.5 h-px w-full", step.number <= doneCount + 1 ? "bg-primary/50" : "bg-border")}
+                  className={cn(
+                    "absolute right-1/2 top-3.5 h-px w-full [@media(max-height:640px)]:top-3",
+                    step.number <= doneCount + 1 ? "bg-primary/50" : "bg-border"
+                  )}
                 />
               ) : null}
               <span
                 tabIndex={0}
                 aria-label={`${tooltip}${isDone ? ", đã xong" : isCurrent ? ", đang diễn ra" : ", chưa tới"}`}
                 className={cn(
-                  "relative z-10 flex h-7 w-7 items-center justify-center rounded-full border text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "relative z-10 flex h-7 w-7 items-center justify-center rounded-full border text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(max-height:640px)]:h-6 [@media(max-height:640px)]:w-6 [@media(max-height:640px)]:text-[0.7rem]",
                   isDone && "border-primary bg-primary/10 text-primary",
                   isCurrent && "border-primary bg-primary text-primary-foreground",
                   !isDone && !isCurrent && "border-border bg-card text-muted-foreground opacity-60"
@@ -62,7 +65,7 @@ export function StepBar({ steps, currentStep, completed, currentLabel }: { steps
               </span>
               <span
                 className={cn(
-                  "mt-1.5 line-clamp-2 px-0.5 text-center text-[0.65rem] leading-tight",
+                  "mt-1.5 line-clamp-2 px-0.5 text-center text-[0.65rem] leading-tight [@media(max-height:640px)]:hidden",
                   isCurrent ? "font-medium text-foreground" : "text-muted-foreground",
                   !isCurrent && "hidden xl:block"
                 )}
@@ -72,7 +75,7 @@ export function StepBar({ steps, currentStep, completed, currentLabel }: { steps
               <span
                 role="tooltip"
                 className={cn(
-                  "pointer-events-none absolute top-9 z-30 hidden w-56 rounded-md border border-border bg-popover px-3 py-2 text-left text-xs text-popover-foreground shadow-md group-focus-within:block group-hover:block",
+                  "pointer-events-none absolute top-9 z-30 hidden w-56 rounded-md border border-border bg-popover px-3 py-2 text-left text-xs text-popover-foreground shadow-md group-focus-within:block group-hover:block [@media(max-height:640px)]:top-7",
                   index < 2 ? "left-0" : index >= total - 2 ? "right-0" : "left-1/2 -translate-x-1/2"
                 )}
               >
@@ -85,6 +88,14 @@ export function StepBar({ steps, currentStep, completed, currentLabel }: { steps
           );
         })}
       </ol>
+      {current ? (
+        <p className="mt-1 hidden truncate text-xs text-muted-foreground md:[@media(max-height:640px)]:block">
+          <span className="font-medium text-foreground">
+            Bước {currentStep}/{total}
+          </span>
+          {` · ${current.title}`}
+        </p>
+      ) : null}
     </nav>
   );
 }

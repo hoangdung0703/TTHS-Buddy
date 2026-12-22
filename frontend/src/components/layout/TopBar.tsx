@@ -41,26 +41,26 @@ export function TopBar({ title, userLabel, onMenuClick }: TopBarProps) {
   }
 
   return (
-    <header className="flex h-16 shrink-0 items-center justify-between border-b border-border bg-background px-6">
-      <div className="flex items-center gap-3">
+    <header className="flex h-16 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-4 sm:px-6">
+      <div className="flex min-w-0 flex-1 items-center gap-3">
         <button
           type="button"
           onClick={onMenuClick}
           aria-label="Mở menu điều hướng"
-          className="-ml-1 flex h-11 w-11 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent md:hidden"
+          className="-ml-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-foreground transition-colors hover:bg-accent md:hidden"
         >
           <Menu className="h-5 w-5" />
         </button>
-        <h1 className="font-serif text-lg font-normal tracking-tight text-foreground">{title}</h1>
+        <h1 className="min-w-0 truncate font-serif text-lg font-normal tracking-tight text-foreground">{title}</h1>
       </div>
 
-      <div className="flex items-center gap-4">
-        <span className="text-sm text-muted-foreground">{formatVietnameseDateTime(new Date())}</span>
+      <div className="flex shrink-0 items-center gap-4">
+        <span className="hidden text-sm text-muted-foreground sm:inline">{formatVietnameseDateTime(new Date())}</span>
         <button
           type="button"
           onClick={handleSignOut}
           title="Đăng xuất"
-          className="flex h-11 w-11 items-center justify-center rounded-full bg-primary text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-medium text-primary-foreground transition-opacity hover:opacity-90"
         >
           {getInitials(userLabel)}
         </button>

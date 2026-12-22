@@ -8,7 +8,7 @@ import { ArrowLeft, Eye, EyeOff, Scale } from "lucide-react";
 import { BackgroundOrbs } from "@/components/brand/BackgroundOrbs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { safeNextPath, signInPath } from "@/lib/authRedirect";
+import { OAUTH_NEXT_STORAGE_KEY, safeNextPath, signInPath } from "@/lib/authRedirect";
 import { getSupabaseClient } from "@/lib/supabaseClient";
 import { warmUpBackend } from "@/lib/serverWakeup";
 
@@ -90,10 +90,16 @@ export function AuthForm({ mode }: AuthFormProps) {
     setMessage("");
 
     try {
+      const target = safeNextPath(new URLSearchParams(window.location.search).get("next"));
+      try {
+        window.sessionStorage.setItem(OAUTH_NEXT_STORAGE_KEY, target);
+      } catch {
+        // Ignore storage restrictions; /auth/callback falls back to /dashboard.
+      }
       const supabase = getSupabaseClient();
       const { error: oauthError } = await supabase.auth.signInWithOAuth({
         provider: "google",
-        options: { redirectTo: `${window.location.origin}/dashboard` },
+        options: { redirectTo: `${window.location.origin}/auth/callback` },
       });
 
       if (oauthError !== null) {

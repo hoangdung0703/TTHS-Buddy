@@ -1,6 +1,8 @@
 // Where to go after signing in. Pure module (tested with `node --test`).
 
 export const DEFAULT_AFTER_SIGN_IN = "/dashboard";
+// sessionStorage key that carries the post-OAuth destination across the Google redirect to /auth/callback.
+export const OAUTH_NEXT_STORAGE_KEY = "tths.auth.oauth_next";
 
 /**
  * The `next` query value if it is a same-origin path, else the dashboard. Rejects absolute URLs,

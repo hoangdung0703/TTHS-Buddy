@@ -116,3 +116,32 @@ export function noteAskLength(note: { title: string | null; content: string }): 
 export function citedToCitation(article: CitedLike): { dieu_number: string; dieu_title: string; law_version: string } {
   return { dieu_number: article.dieu_number, dieu_title: article.dieu_title ?? "", law_version: article.law_version ?? article.document };
 }
+
+export const NOTE_SORT_OPTIONS: readonly { value: "updated_at" | "created_at" | "title"; label: string }[] = [
+  { value: "updated_at", label: "Mới sửa" },
+  { value: "created_at", label: "Mới tạo" },
+  { value: "title", label: "Tên A–Z" }
+];
+
+// Normalized comparison for note editor dirty detection (matches the trimmed payload sent to PUT).
+export interface NoteDraftSnapshot {
+  title: string;
+  content: string;
+  tag: string;
+  chapter: string;
+}
+
+export function normalizeNoteDraft(draft: NoteDraftSnapshot): NoteDraftSnapshot {
+  return {
+    title: draft.title.trim(),
+    content: draft.content.trim(),
+    tag: draft.tag.trim(),
+    chapter: draft.chapter
+  };
+}
+
+export function isNoteDraftDirty(current: NoteDraftSnapshot, saved: NoteDraftSnapshot): boolean {
+  const a = normalizeNoteDraft(current);
+  const b = normalizeNoteDraft(saved);
+  return a.title !== b.title || a.content !== b.content || a.tag !== b.tag || a.chapter !== b.chapter;
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertCircle, Check, Copy, Scale, SendHorizontal } from "lucide-react";
+import { AlertCircle, Check, Copy, Scale, SendHorizontal, Square } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
@@ -76,12 +76,13 @@ export function ChatView({ conversationId }: ChatViewProps) {
   // when no status has arrived - including against an older backend that does not send the event
   // at all, in which case the original caption shows exactly as before.
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const slowRequest = useSlowRequestNotice();
+  const { isSlow: isSlowRequest, start: startSlowRequest, stop: stopSlowRequest } = useSlowRequestNotice();
   // Feature nhỏ - "Sao chép" button transient feedback: which assistant message's copy just
   // succeeded, reset after COPY_FEEDBACK_DURATION_MS so the icon/label reverts on its own.
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -129,10 +130,25 @@ export function ChatView({ conversationId }: ChatViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId, searchParams]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
   // Re-runs whenever the URL's conversationId changes (including navigating directly from one
   // conversation to another via the Sidebar, which Next.js may reuse the same page component
   // instance for - a plain "load once on mount" effect would miss that transition entirely).
   useEffect(() => {
+    if (abortRef.current !== null) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setIsSending(false);
+      setStreamingMessageId(null);
+      setStatusMessage(null);
+      stopSlowRequest();
+    }
     setActiveConversationId(conversationId);
     setError(null);
 
@@ -190,7 +206,7 @@ export function ChatView({ conversationId }: ChatViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [conversationId]);
+  }, [conversationId, stopSlowRequest]);
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -205,11 +221,29 @@ export function ChatView({ conversationId }: ChatViewProps) {
     el.style.height = `${el.scrollHeight}px`;
   }, [input]);
 
+  function handleStop(): void {
+    const controller = abortRef.current;
+    if (controller === null) {
+      return;
+    }
+    controller.abort();
+    abortRef.current = null;
+    setIsSending(false);
+    setStreamingMessageId(null);
+    setStatusMessage(null);
+    stopSlowRequest();
+  }
+
   async function handleAsk(question: string): Promise<void> {
     const trimmed = question.trim();
     if (trimmed.length === 0 || isSending) {
       return;
     }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isStale = (): boolean => controller.signal.aborted || abortRef.current !== controller;
 
     // Keeps messagesRef synchronously in step with every update made in this function, so the
     // finally block below can hand the freshest array to pendingFreshConversationHandoff without
@@ -226,7 +260,7 @@ export function ChatView({ conversationId }: ChatViewProps) {
 
     setError(null);
     setStatusMessage(null);
-    slowRequest.start();
+    startSlowRequest();
     setInput("");
     updateMessages((current) => [...current, { id: createMessageId(), role: "user", content: trimmed }]);
     setIsSending(true);
@@ -256,6 +290,7 @@ export function ChatView({ conversationId }: ChatViewProps) {
     try {
       await sendChatQuery(trimmed, activeConversationId, {
         onCitations: (event) => {
+          if (isStale()) return;
           setActiveConversationId(event.conversation_id);
           if (conversationId === null) {
             newlyStartedConversationId = event.conversation_id;
@@ -270,20 +305,23 @@ export function ChatView({ conversationId }: ChatViewProps) {
           );
         },
         onError: (event) => {
+          if (isStale()) return;
           // The server reports a mid-stream failure this way because the response is already 200
           // by the time it happens. Surfaced through the same error banner as a transport
           // failure, so the student sees one consistent message either way.
           setStatusMessage(null);
-          slowRequest.stop();
+          stopSlowRequest();
           setError(event.message);
         },
         onStatus: (event) => {
+          if (isStale()) return;
           // Reaching this means the instance is awake and working, so the cold-boot notice would
           // now be misleading even though the answer has not arrived.
-          slowRequest.stop();
+          stopSlowRequest();
           setStatusMessage(event.message);
         },
         onDelta: (event) => {
+          if (isStale()) return;
           // The first real token supersedes any progress text - on the streamed path this is the
           // answer starting, on the buffered path it is the whole answer arriving at once.
           setStatusMessage(null);
@@ -299,6 +337,7 @@ export function ChatView({ conversationId }: ChatViewProps) {
           // static suggestion chips (GET /api/chat/suggestions) are unrelated and unaffected.
         },
         onGradingResult: (event) => {
+          if (isStale()) return;
           ensureAssistantMessage();
           updateMessages((current) =>
             current.map((message) =>
@@ -306,22 +345,28 @@ export function ChatView({ conversationId }: ChatViewProps) {
             )
           );
         }
-      });
+      }, controller.signal);
     } catch (submitError) {
+      if (controller.signal.aborted) {
+        return;
+      }
       const message =
         submitError instanceof ApiError ? submitError.message : "Không thể lấy câu trả lời, vui lòng thử lại.";
       setError(message);
     } finally {
-      setIsSending(false);
-      setStreamingMessageId(null);
-      setStatusMessage(null);
-      slowRequest.stop();
-      if (newlyStartedConversationId !== null) {
-        pendingFreshConversationHandoff = {
-          conversationId: newlyStartedConversationId,
-          messages: messagesRef.current
-        };
-        router.replace(`/chat/${newlyStartedConversationId}`);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsSending(false);
+        setStreamingMessageId(null);
+        setStatusMessage(null);
+        stopSlowRequest();
+        if (!controller.signal.aborted && newlyStartedConversationId !== null) {
+          pendingFreshConversationHandoff = {
+            conversationId: newlyStartedConversationId,
+            messages: messagesRef.current
+          };
+          router.replace(`/chat/${newlyStartedConversationId}`);
+        }
       }
     }
   }
@@ -440,7 +485,7 @@ export function ChatView({ conversationId }: ChatViewProps) {
           </div>
         ) : null}
 
-        {isSending && slowRequest.isSlow ? (
+        {isSending && isSlowRequest ? (
           <p className="rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
             {SLOW_REQUEST_NOTICE}
           </p>
@@ -496,13 +541,26 @@ export function ChatView({ conversationId }: ChatViewProps) {
           className="max-h-[200px] min-h-11 flex-1 resize-none overflow-y-auto bg-transparent px-3 py-2.5 text-sm text-foreground outline-none"
           disabled={isSending}
         />
-        <button
-          type="submit"
-          disabled={isSending || input.trim().length === 0}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40"
-        >
-          <SendHorizontal className="h-4 w-4" />
-        </button>
+        {isSending ? (
+          <button
+            type="button"
+            onClick={handleStop}
+            data-testid="chat-stop"
+            title="Dừng"
+            aria-label="Dừng"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-border bg-secondary text-secondary-foreground transition-colors hover:bg-accent"
+          >
+            <Square className="h-3.5 w-3.5 fill-current" />
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={input.trim().length === 0}
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity disabled:opacity-40"
+          >
+            <SendHorizontal className="h-4 w-4" />
+          </button>
+        )}
       </form>
 
       <p className="pt-3 text-center text-xs text-muted-foreground">

@@ -142,18 +142,21 @@ export function RecordDocument({ record }: { record: TrialRecordDocument }) {
 
       <p className="text-right text-[0.7rem] italic leading-snug text-muted-foreground print:text-black">{record.form_reference}</p>
 
-      <header className="grid grid-cols-2 gap-4 text-center text-sm">
-        <div className="flex flex-col items-center gap-1">
-          <p className="font-bold uppercase">{record.court_name}</p>
+      <header
+        data-testid="record-header"
+        className="grid grid-cols-1 gap-4 text-center text-sm sm:grid-cols-2 print:grid-cols-2"
+      >
+        <div className="flex min-w-0 flex-col items-center gap-1">
+          <p className="break-words font-bold uppercase">{record.court_name}</p>
           <span aria-hidden="true" className="h-px w-16 bg-foreground/60" />
         </div>
-        <div className="flex flex-col items-center gap-0.5">
+        <div className="flex min-w-0 flex-col items-center gap-0.5">
           {record.national_header.map((line, index) => (
-            <p key={index} className={index === 0 ? "font-bold uppercase" : "font-semibold"}>
+            <p key={index} className={cn("break-words", index === 0 ? "font-bold uppercase" : "font-semibold")}>
               {line}
             </p>
           ))}
-          <span aria-hidden="true" className="mt-1 h-px w-32 bg-foreground/60" />
+          <span aria-hidden="true" className="mt-1 h-px w-32 max-w-full bg-foreground/60" />
         </div>
       </header>
 
@@ -181,12 +184,15 @@ export function RecordDocument({ record }: { record: TrialRecordDocument }) {
         ))}
       </div>
 
-      <div className="mt-4 grid break-inside-avoid grid-cols-2 gap-6 text-center">
+      <div
+        data-testid="record-signatures"
+        className="mt-4 grid break-inside-avoid grid-cols-1 gap-6 text-center sm:grid-cols-2 print:grid-cols-2"
+      >
         {record.signatures.map((signature, index) => (
-          <div key={index} className="flex flex-col items-center gap-1">
-            <p className="text-sm font-bold uppercase">{signature.title}</p>
-            <p className="text-xs italic text-muted-foreground print:text-black">{signature.note}</p>
-            <span aria-hidden="true" className="h-16" />
+          <div key={index} className="flex min-w-0 flex-col items-center gap-1">
+            <p className="break-words text-sm font-bold uppercase">{signature.title}</p>
+            <p className="break-words text-xs italic text-muted-foreground print:text-black">{signature.note}</p>
+            <span aria-hidden="true" className="h-10 sm:h-16 print:h-16" />
             <p className="font-semibold">{signature.name}</p>
           </div>
         ))}

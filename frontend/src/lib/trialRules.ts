@@ -4,6 +4,7 @@
 // here only translate that list into UI pieces and pre-check text the server would reject anyway.
 
 import type {
+  TrialAdditionalFine,
   TrialClerkDraft,
   TrialClerkSection,
   TrialConfig,
@@ -1054,10 +1055,38 @@ export const DECISION_UNSET_MESSAGES: Record<"guilty" | "penalty_type", string> 
   penalty_type: "Chọn loại hình phạt chính trước khi lưu (không phạm tội thì chọn “Không có hình phạt”)."
 };
 
-// The PUT /decision body.decision. Only the contract's fields; fine_vnd only with phạt tiền,
-// probation only with án treo; exhibits without a chosen disposition are left out (the server then
-// reports exhibit_missing). Null when a schema-required choice is still unset.
-export function decisionBody(values: DecisionFormValues, form: Pick<TrialDecisionForm, "dieu" | "exhibits">): TrialDecisionDraft | null {
+// Whether the optional additional fine box applies (contract 5.4: e.g. khoản 5 Điều 171/173/174
+// BLHS when guilty with a main penalty other than phạt tiền or không; hidden for Điều 134 or an
+// older backend that omits form.additional_fine).
+export function showsAdditionalFine(
+  values: Pick<DecisionFormValues, "guilty" | "penalty_type">,
+  form: Pick<TrialDecisionForm, "additional_fine">
+): boolean {
+  return (
+    values.guilty === true
+    && values.penalty_type !== "phat_tien"
+    && values.penalty_type !== "khong"
+    && form.additional_fine != null
+  );
+}
+
+// Hint shown under the optional additional fine input.
+export function additionalFineHint(additionalFine: TrialAdditionalFine, dieu: string): string {
+  const range = additionalFine.min_vnd !== null && additionalFine.max_vnd !== null
+    ? `${additionalFine.min_vnd.toLocaleString("vi-VN")} – ${additionalFine.max_vnd.toLocaleString("vi-VN")} đ`
+    : "theo quy định của điều luật";
+  return `Khoản ${additionalFine.khoan} Điều ${dieu} BLHS: ${range}. Để trống nếu không áp dụng.`;
+}
+
+// The PUT /decision body.decision. Only the contract's fields; fine_vnd when using phạt tiền as
+// main penalty OR as additional fine (when form.additional_fine is present), null when acquitted,
+// penalty_type = khong, or blank; probation only with án treo; exhibits without a chosen
+// disposition are left out (the server then reports exhibit_missing). Null when a schema-required
+// choice is still unset.
+export function decisionBody(
+  values: DecisionFormValues,
+  form: Pick<TrialDecisionForm, "dieu" | "exhibits" | "additional_fine">
+): TrialDecisionDraft | null {
   if (values.guilty === null || values.penalty_type === "") {
     return null;
   }
@@ -1068,6 +1097,7 @@ export function decisionBody(values: DecisionFormValues, form: Pick<TrialDecisio
       exhibits.push({ evidence_id: id, disposition });
     }
   }
+  const allowFine = values.guilty === true && (values.penalty_type === "phat_tien" || showsAdditionalFine(values, form));
   return {
     guilty: values.guilty,
     dieu: form.dieu,
@@ -1075,7 +1105,7 @@ export function decisionBody(values: DecisionFormValues, form: Pick<TrialDecisio
     diem: [...values.diem],
     penalty_type: values.penalty_type,
     penalty_months: parseWholeNumber(values.penalty_months),
-    fine_vnd: values.penalty_type === "phat_tien" ? parseWholeNumber(values.fine_vnd) : null,
+    fine_vnd: allowFine ? parseWholeNumber(values.fine_vnd) : null,
     suspended: values.suspended,
     probation_months: values.suspended ? parseWholeNumber(values.probation_months) : null,
     applies_dieu_54: values.applies_dieu_54,

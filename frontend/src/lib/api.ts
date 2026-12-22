@@ -31,11 +31,13 @@ import type {
   NoteAiHistory,
   NoteAnalysis,
   NoteListResponse,
+  NotePatchRequest,
   NoteQuizDetail,
   NoteQuizListResponse,
   NoteQuizSubmitResponse,
   NoteQuizSummary,
   NotesConfig,
+  NoteSort,
   NoteUpsertRequest,
   QuizAnswer,
   QuizGenerateResponse,
@@ -181,47 +183,69 @@ function dispatchSseBlock(block: string, handlers: ChatStreamHandlers): void {
 }
 
 // Reads a 2xx SSE body block by block. Shared by every streaming route (chat, notes, trials).
-async function readSseBlocks(body: ReadableStream<Uint8Array>, onBlock: (block: string) => void): Promise<void> {
+async function readSseBlocks(
+  body: ReadableStream<Uint8Array>,
+  onBlock: (block: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (done || signal?.aborted) {
+        break;
+      }
 
-    buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true });
 
-    let separatorIndex = buffer.indexOf("\n\n");
-    while (separatorIndex !== -1) {
-      onBlock(buffer.slice(0, separatorIndex));
-      buffer = buffer.slice(separatorIndex + 2);
-      separatorIndex = buffer.indexOf("\n\n");
+      let separatorIndex = buffer.indexOf("\n\n");
+      while (separatorIndex !== -1) {
+        if (signal?.aborted) {
+          return;
+        }
+        onBlock(buffer.slice(0, separatorIndex));
+        buffer = buffer.slice(separatorIndex + 2);
+        separatorIndex = buffer.indexOf("\n\n");
+      }
     }
+  } finally {
+    reader.releaseLock();
   }
 }
 
 // Shared by sendChatQuery and askAboutPassage - both routes speak the same SSE event format. Throws
 // ApiError for a non-2xx response (auth, rate limit, validation), which arrives before the stream
 // starts; failures after that arrive as an `error` event instead.
-async function readSseStream(response: Response, handlers: ChatStreamHandlers): Promise<void> {
+async function readSseStream(response: Response, handlers: ChatStreamHandlers, signal?: AbortSignal): Promise<void> {
   if (!response.ok || response.body === null) {
     const errorMessage = await response.text();
     throw new ApiError(response.status, errorMessage || `Request failed with status ${response.status}`);
   }
 
-  await readSseBlocks(response.body, (block) => dispatchSseBlock(block, handlers));
+  await readSseBlocks(response.body, (block) => dispatchSseBlock(block, handlers), signal);
 }
 
 export async function sendChatQuery(
   question: string,
   conversationId: string | null,
-  handlers: ChatStreamHandlers
+  handlers: ChatStreamHandlers,
+  signal?: AbortSignal
 ): Promise<void> {
   if (isMockDataEnabled()) {
+    if (signal?.aborted) {
+      return;
+    }
     const mock = await withMockDelay(resolveMockChatAnswer(question));
+    if (signal?.aborted) {
+      return;
+    }
     handlers.onCitations({
       citations: mock.citations,
       related_articles: [],
@@ -234,13 +258,17 @@ export async function sendChatQuery(
   }
 
   const authHeader = await getAuthHeader();
+  if (signal?.aborted) {
+    return;
+  }
   const response = await fetch(`${getApiBaseUrl()}/api/chat/query`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeader },
-    body: JSON.stringify(conversationId ? { question, conversation_id: conversationId } : { question })
+    body: JSON.stringify(conversationId ? { question, conversation_id: conversationId } : { question }),
+    signal
   });
 
-  await readSseStream(response, handlers);
+  await readSseStream(response, handlers, signal);
 }
 
 export async function getConversations(): Promise<ConversationSummary[]> {
@@ -396,6 +424,7 @@ export interface NotesQuery {
   // v2 (docs/vo-ghi/API-CONTRACT.md 3). A pre-v2 backend ignores these and returns every note.
   q?: string;
   chapter?: string;
+  sort?: NoteSort;
   limit?: number;
   offset?: number;
 }
@@ -404,6 +433,7 @@ export async function getNotes(query: NotesQuery = {}): Promise<NoteListResponse
   const params = new URLSearchParams();
   if (query.q) params.set("q", query.q);
   if (query.chapter) params.set("chapter", query.chapter);
+  if (query.sort) params.set("sort", query.sort);
   if (query.limit !== undefined) params.set("limit", String(query.limit));
   if (query.offset) params.set("offset", String(query.offset));
   const search = params.toString();
@@ -509,7 +539,11 @@ export async function createNote(request: NoteUpsertRequest): Promise<Note> {
 }
 
 export async function updateNote(noteId: string, request: NoteUpsertRequest): Promise<Note> {
-  return apiFetch<Note>(`/api/notes/${noteId}`, { method: "PUT", body: JSON.stringify(request) });
+  return apiFetch<Note>(`/api/notes/${encodeURIComponent(noteId)}`, { method: "PUT", body: JSON.stringify(request) });
+}
+
+export async function patchNote(noteId: string, request: NotePatchRequest): Promise<Note> {
+  return apiFetch<Note>(`/api/notes/${encodeURIComponent(noteId)}`, { method: "PATCH", body: JSON.stringify(request) });
 }
 
 export async function deleteNote(noteId: string): Promise<void> {

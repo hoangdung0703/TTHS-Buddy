@@ -673,17 +673,17 @@ export function TrialHearing({ sessionId }: { sessionId: string }) {
   ) : null;
 
   return (
-    <div className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] xl:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] 2xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)]">
-      <div className="flex min-w-0 flex-col gap-5">
-        <header className="flex flex-col gap-3">
+    <div className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,22rem)] xl:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] 2xl:grid-cols-[minmax(0,1fr)_minmax(0,26rem)] [@media(max-height:640px)]:gap-4 [@media(max-height:640px)]:py-2.5">
+      <div className="flex min-w-0 flex-col gap-5 [@media(max-height:640px)]:gap-2.5">
+        <header className="flex flex-col gap-3 [@media(max-height:640px)]:gap-1.5">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <Link href="/trial" className="mb-1 inline-flex min-h-9 items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+              <Link href="/trial" className="mb-1 inline-flex min-h-9 items-center gap-1 text-xs text-muted-foreground hover:text-foreground [@media(max-height:640px)]:mb-0 [@media(max-height:640px)]:min-h-6">
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Danh sách phiên tòa
               </Link>
-              <h1 className="break-words font-serif text-2xl font-light leading-tight tracking-tight text-foreground">{detail.title}</h1>
-              <p className="mt-1 text-xs text-muted-foreground">
+              <h1 className="break-words font-serif text-2xl font-light leading-tight tracking-tight text-foreground [@media(max-height:640px)]:text-lg">{detail.title}</h1>
+              <p className="mt-1 text-xs text-muted-foreground [@media(max-height:640px)]:mt-0.5">
                 {detail.court.name} · {detail.court.hearing_date} · Vai của bạn: {TRIAL_ROLE_LABELS[detail.user_role] ?? detail.user_role}
               </p>
             </div>
@@ -836,7 +836,7 @@ export function TrialHearing({ sessionId }: { sessionId: string }) {
           <div ref={endRef} />
         </div>
 
-        <div ref={composerRef} data-testid="trial-composer-dock" className="sticky bottom-0 z-10 -mx-4 flex flex-col gap-2 border-t border-border bg-background/95 px-4 pb-4 pt-3 backdrop-blur sm:-mx-6 sm:px-6">
+        <div ref={composerRef} data-testid="trial-composer-dock" className="sticky bottom-0 z-10 -mx-4 flex flex-col gap-2 border-t border-border bg-background/95 px-4 pb-4 pt-3 backdrop-blur sm:-mx-6 sm:px-6 [@media(max-height:640px)]:pb-2 [@media(max-height:640px)]:pt-2">
           {newBelow ? (
             <button
               type="button"
@@ -946,9 +946,14 @@ export function TrialHearing({ sessionId }: { sessionId: string }) {
 
       <aside
         aria-label={isClerk ? "Ghi chép và hồ sơ vụ án" : presiding !== null ? "Điều hành và hồ sơ vụ án" : "Hồ sơ vụ án"}
-        className="hidden min-w-0 lg:sticky lg:top-12 lg:block lg:max-h-[calc(100vh-8rem)] lg:self-start lg:overflow-hidden"
+        className="hidden min-w-0 lg:sticky lg:top-12 lg:block lg:max-h-[calc(100vh-8rem)] lg:self-start lg:overflow-hidden [@media(max-height:640px)]:lg:top-10 [@media(max-height:640px)]:lg:max-h-[calc(100vh-7.75rem)]"
       >
-        <div className={cn("flex max-h-[calc(100vh-8rem)] flex-col rounded-xl border border-primary/[0.08] bg-card p-4 shadow-[0_2px_20px_rgba(30,36,96,0.05)]", workTab && "h-[calc(100vh-8rem)]")}>
+        <div
+          className={cn(
+            "flex max-h-[calc(100vh-8rem)] flex-col rounded-xl border border-primary/[0.08] bg-card p-4 shadow-[0_2px_20px_rgba(30,36,96,0.05)] [@media(max-height:640px)]:max-h-[calc(100vh-7.75rem)] [@media(max-height:640px)]:p-3",
+            workTab && "h-[calc(100vh-8rem)] [@media(max-height:640px)]:h-[calc(100vh-7.75rem)]"
+          )}
+        >
           <div className="mb-2 flex items-center justify-between gap-2">
             {hasWorkTab ? (
               <div role="tablist" aria-label="Khung bên" className="flex gap-1 rounded-full bg-muted p-0.5">

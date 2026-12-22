@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { signInPath } from "@/lib/authRedirect";
 import { getSupabaseClient } from "@/lib/supabaseClient";
 
 interface AuthSessionState {
@@ -10,21 +11,23 @@ interface AuthSessionState {
   email: string | null;
 }
 
-// Redirects to /login whenever there is no active Supabase session, and keeps
-// the returned email in sync with sign-in / sign-out events.
+// Redirects to /login whenever there is no active Supabase session, preserving the current path
+// and query (?next=...) for unauthenticated visits so deep links like /trial/new?role=ksv survive
+// sign-in, while explicit sign-outs land on plain /login.
 export function useAuthSession(): AuthSessionState {
   const router = useRouter();
   const [state, setState] = useState<AuthSessionState>({ loading: true, email: null });
 
   useEffect(() => {
     const supabase = getSupabaseClient();
+    const currentSignInUrl = (): string => signInPath(`${window.location.pathname}${window.location.search}`);
 
     const loadSession = async (): Promise<void> => {
       const { data } = await supabase.auth.getSession();
       const session = data.session;
 
       if (session === null) {
-        router.replace("/login");
+        router.replace(currentSignInUrl());
         return;
       }
 
@@ -33,9 +36,9 @@ export function useAuthSession(): AuthSessionState {
 
     void loadSession();
 
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: subscription } = supabase.auth.onAuthStateChange((event, session) => {
       if (session === null) {
-        router.replace("/login");
+        router.replace(event === "SIGNED_OUT" ? "/login" : currentSignInUrl());
         return;
       }
 

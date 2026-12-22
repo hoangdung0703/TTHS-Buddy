@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  additionalFineHint,
   DECISION_UNSET_MESSAGES,
   decisionFieldShown,
   decisionFindingsFor,
@@ -22,6 +23,7 @@ import {
   parseWholeNumber,
   PENALTY_TYPE_LABELS,
   penaltyFrameText,
+  showsAdditionalFine,
   type DecisionFormValues
 } from "@/lib/trialRules";
 import type {
@@ -353,6 +355,18 @@ export function DecisionForm({ decision, values, onChange, caseFile, unset, dirt
         {values.penalty_type === "phat_tien" ? (
           <div id={fieldAnchor("fine_vnd")} className="flex flex-col gap-1.5">
             <NumberBox id={`${id}-fine`} label="Mức phạt tiền" value={values.fine_vnd} onChange={(value) => set("fine_vnd", value)} unit="đồng" testId="decision-fine" />
+          </div>
+        ) : showsAdditionalFine(values, form) && form.additional_fine != null ? (
+          <div id={fieldAnchor("fine_vnd")} data-testid="decision-additional-fine-group" className="flex flex-col gap-1.5">
+            <NumberBox
+              id={`${id}-additional-fine`}
+              label="Phạt tiền bổ sung (tùy chọn)"
+              value={values.fine_vnd}
+              onChange={(value) => set("fine_vnd", value)}
+              unit="đồng"
+              hint={additionalFineHint(form.additional_fine, form.dieu)}
+              testId="decision-additional-fine"
+            />
           </div>
         ) : null}
         <FieldFindings check={check} field="fine_vnd" />
@@ -808,9 +822,11 @@ export function DecisionSummary({ draft, caseFile }: { draft: TrialDecisionDraft
     : draft.penalty_type === "phat_tien"
       ? `Phạt tiền ${draft.fine_vnd !== null ? formatVnd(draft.fine_vnd) : "......"}.`
       : `${PENALTY_TYPE_LABELS[draft.penalty_type]} ${draft.penalty_months !== null ? monthsLabel(draft.penalty_months) : "......"}${draft.suspended ? `, cho hưởng án treo, thử thách ${draft.probation_months !== null ? monthsLabel(draft.probation_months) : "......"}` : ""}.`;
+  const hasAdditionalFine = draft.fine_vnd !== null && draft.penalty_type !== "phat_tien" && draft.penalty_type !== "khong";
   const rows: [string, string][] = [
     ["Tội danh", draft.guilty ? `Bị cáo phạm tội; ${draft.diem.length ? `điểm ${lettersLabel(draft.diem)} ` : ""}khoản ${draft.khoan} Điều ${draft.dieu} Bộ luật Hình sự.` : "Bị cáo không phạm tội."],
     ["Hình phạt chính", `${penalty}${draft.applies_dieu_54 ? " Áp dụng Điều 54 Bộ luật Hình sự." : ""}`],
+    ...(hasAdditionalFine && draft.fine_vnd !== null ? [["Hình phạt bổ sung", `Phạt tiền ${formatVnd(draft.fine_vnd)}.`] as [string, string]] : []),
     ["Tình tiết giảm nhẹ", circumstances(draft.mitigating, "51")],
     ["Tình tiết tăng nặng", circumstances(draft.aggravating, "52")],
     ["Bồi thường", draft.civil_amount_vnd ? formatVnd(draft.civil_amount_vnd) : "Không quyết định khoản bồi thường."],
