@@ -11,7 +11,13 @@ from app.core.config import Settings, get_settings
 from app.core.data_access import DataUnavailable
 from app.core.logging import get_logger, log_exception_without_message
 from app.core.rate_limit import DEFAULT_RATE_LIMIT, LLM_ROUTE_RATE_LIMIT, limiter
-from app.core.request_telemetry import finish_request, mark_context_unavailable, set_history_saved, start_request
+from app.core.request_telemetry import (
+    current as current_telemetry,
+    finish_request,
+    mark_context_unavailable,
+    set_history_saved,
+    start_request,
+)
 from app.core.security import require_supabase_user
 from app.models.auth import AuthUser
 from app.models.chat import ChatStreamErrorEvent, ChatStreamStatusEvent
@@ -34,6 +40,7 @@ from app.models.notes import (
     NoteUpsertRequest,
 )
 from app.services.chat_log_service import SOURCE_NOTES, get_recent_turns, log_chat_query
+from app.services.llm_usage_service import record_usage_event
 from app.services.notes_ask_service import stream_answer_about_passage
 from app.services.notes_catalog import (
     NotesCatalog,
@@ -349,6 +356,7 @@ async def ask_about_passage(
                 if body.note_id is not None:
                     save_ask(supabase_client, current_user.user_id, body.note_id, body.scope, body.question,
                              result, conversation_id)
+            record_usage_event(supabase_client, current_telemetry(), outcome)
             finish_request(outcome, failure)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

@@ -85,6 +85,17 @@ def _post_with_retry(url: str, api_key: str, body: dict, *,
     raise last_error
 
 
+def _extract_usage_metadata(data: dict) -> tuple[int, int, int, int]:
+    """Extracts raw token counts from Gemini's usageMetadata without summing or inferring."""
+    usage = data.get("usageMetadata") or {}
+    return (
+        int(usage.get("promptTokenCount", 0) or 0),
+        int(usage.get("candidatesTokenCount", 0) or 0),
+        int(usage.get("thoughtsTokenCount", 0) or 0),
+        int(usage.get("cachedContentTokenCount", 0) or 0),
+    )
+
+
 def embed_query(text: str, settings: Settings) -> list[float]:
     url = EMBED_CONTENT_URL_TEMPLATE.format(model=settings.gemini_embedding_model)
     body = {
@@ -94,13 +105,15 @@ def embed_query(text: str, settings: Settings) -> list[float]:
         "outputDimensionality": OUTPUT_DIMENSIONALITY
     }
     response = _post_with_retry(url, settings.google_api_key, body)
+    telemetry.record_embed_usage(len(text))
     return response.json()["embedding"]["values"]
 
 
 def generate_answer(system_prompt: str, user_prompt: str, settings: Settings, response_json: bool = False,
                      response_schema: dict | None = None, timeout: float = REQUEST_TIMEOUT_SECONDS,
                      max_attempts: int = MAX_TRANSIENT_RETRIES) -> str:
-    url = GENERATE_CONTENT_URL_TEMPLATE.format(model=settings.gemini_chat_model)
+    model = settings.gemini_chat_model
+    url = GENERATE_CONTENT_URL_TEMPLATE.format(model=model)
     generation_config: dict[str, object] = {"temperature": 0.1}
     if response_json:
         # Used by scenario_grading_service.py's grading call and query_understanding_service.py's
@@ -123,6 +136,14 @@ def generate_answer(system_prompt: str, user_prompt: str, settings: Settings, re
     response = _post_with_retry(url, settings.google_api_key, body,
                                  timeout=timeout, max_attempts=max_attempts)
     data = response.json()
+    prompt_tokens, output_tokens, thinking_tokens, cached_tokens = _extract_usage_metadata(data)
+    telemetry.record_llm_usage(
+        model,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        cached_tokens=cached_tokens,
+    )
 
     candidates = data.get("candidates", [])
     if not candidates:
@@ -178,18 +199,25 @@ def generate_json_with_usage(system_prompt: str, user_prompt: str, settings: Set
                                 timeout=timeout, max_attempts=max_attempts)
     latency = time.monotonic() - started
     data = response.json()
+    prompt_tokens, output_tokens, thinking_tokens, cached_tokens = _extract_usage_metadata(data)
+    telemetry.record_llm_usage(
+        model,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        cached_tokens=cached_tokens,
+    )
     candidates = data.get("candidates", [])
     if not candidates:
         raise RuntimeError("Gemini generateContent returned no candidates")
     parts = candidates[0].get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    usage = data.get("usageMetadata", {})
     return GeminiJsonResult(
         text=text.strip(), model=model, latency_seconds=latency,
-        prompt_tokens=int(usage.get("promptTokenCount", 0)),
-        output_tokens=int(usage.get("candidatesTokenCount", 0)),
-        thinking_tokens=int(usage.get("thoughtsTokenCount", 0)),
-        cached_tokens=int(usage.get("cachedContentTokenCount", 0)),
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking_tokens,
+        cached_tokens=cached_tokens,
         finish_reason=candidates[0].get("finishReason"),
     )
 
@@ -250,6 +278,7 @@ async def stream_generate_answer(
 
         for attempt in range(1, max_attempts + 1):
             yielded_any = False
+            latest_usage: tuple[int, int, int, int] | None = None
             # Deadline is absolute (set once per attempt, before opening the connection) and
             # covers BOTH connect+headers AND the subsequent wait for the first real text chunk -
             # NOT just the latter. TTFB (time to response headers) was observed to be the dominant
@@ -303,6 +332,10 @@ async def stream_generate_answer(
                                 continue
 
                             chunk = json.loads(payload)
+                            # Gemini SSE sends cumulative usageMetadata across chunks; keep the
+                            # latest snapshot and record it once when this attempt ends.
+                            if isinstance(chunk.get("usageMetadata"), dict):
+                                latest_usage = _extract_usage_metadata(chunk)
                             candidates = chunk.get("candidates", [])
                             if not candidates:
                                 continue
@@ -318,6 +351,16 @@ async def stream_generate_answer(
                                     yielded_any = True
                                     yield text
                     finally:
+                        if latest_usage is not None:
+                            telemetry.record_llm_usage(
+                                current_model,
+                                prompt_tokens=latest_usage[0],
+                                output_tokens=latest_usage[1],
+                                thinking_tokens=latest_usage[2],
+                                cached_tokens=latest_usage[3],
+                            )
+                        elif yielded_any:
+                            telemetry.record_llm_usage(current_model)
                         await stream_cm.__aexit__(None, None, None)
                 return
             except (httpx.TransportError, httpx.HTTPStatusError, TimeoutError, asyncio.TimeoutError) as error:

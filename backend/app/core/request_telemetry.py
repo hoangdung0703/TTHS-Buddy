@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -89,6 +90,25 @@ class RequestTelemetry:
     # Whether log_chat_query stored the turn. Only meaningful when there was an answer to store;
     # False means the student will not find this turn in their history after a reload.
     history_saved: bool | None = None
+    # Raw user id kept in memory ONLY for persisting llm_usage_events; never written to stdout logs
+    # (stdout always emits user_hash).
+    user_id: str | None = None
+    # Optional mock-trial session id (set on /api/trials and /api/trials/{id}/turn) for grouping
+    # token cost per session in llm_usage_events.
+    trial_session_id: str | None = None
+    # Raw token and call counts accumulated across every Gemini call in this request (including
+    # retries, Rule 9 regenerations, HyDE, re-rank, and guard-rejected trial attempts).
+    llm_calls: int = 0
+    embed_calls: int = 0
+    embed_chars: int = 0
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    cached_tokens: int = 0
+    by_model: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Guards concurrent mutations from worker threads (e.g. HyDE + embed_query + multi-part
+    # retrieval running in parallel via asyncio.to_thread).
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def elapsed(self) -> float:
         return time.monotonic() - self.started_monotonic
@@ -103,7 +123,12 @@ def current() -> RequestTelemetry | None:
     return _current.get()
 
 
-def start_request(user_id: str, source: str = "chat", passage_chars: int | None = None) -> RequestTelemetry:
+def start_request(
+    user_id: str,
+    source: str = "chat",
+    passage_chars: int | None = None,
+    trial_session_id: str | None = None,
+) -> RequestTelemetry:
     """Emits the START line and binds the telemetry object to the current context.
 
     Called as early in the handler as possible - after auth and rate limiting (a rejected request
@@ -119,6 +144,8 @@ def start_request(user_id: str, source: str = "chat", passage_chars: int | None 
         started_monotonic=time.monotonic(),
         source=source,
         passage_chars=passage_chars,
+        user_id=user_id,
+        trial_session_id=str(trial_session_id) if trial_session_id else None,
     )
     _current.set(telemetry)
     start_payload: dict[str, Any] = {
@@ -148,8 +175,9 @@ def stage(name: str) -> Iterator[None]:
         yield
     finally:
         taken = time.monotonic() - started
-        telemetry.stage_seconds[name] = round(telemetry.stage_seconds.get(name, 0.0) + taken, 3)
-        telemetry.stage_counts[name] = telemetry.stage_counts.get(name, 0) + 1
+        with telemetry._lock:
+            telemetry.stage_seconds[name] = round(telemetry.stage_seconds.get(name, 0.0) + taken, 3)
+            telemetry.stage_counts[name] = telemetry.stage_counts.get(name, 0) + 1
 
 
 def set_path(path: str) -> None:
@@ -205,6 +233,86 @@ def set_history_saved(saved: bool) -> None:
         telemetry.history_saved = saved
 
 
+def set_trial_session_id(session_id: str | None) -> None:
+    if (telemetry := _current.get()) is not None:
+        with telemetry._lock:
+            telemetry.trial_session_id = str(session_id) if session_id else None
+
+
+def record_llm_usage(
+    model: str,
+    *,
+    prompt_tokens: int = 0,
+    output_tokens: int = 0,
+    thinking_tokens: int = 0,
+    cached_tokens: int = 0,
+) -> None:
+    """Accumulates one Gemini generateContent/streamGenerateContent call into the current request.
+
+    Values are raw counts from Gemini's usageMetadata (never summed or inferred into one another).
+    Thread-safe: callers inside asyncio.to_thread worker threads share one RequestTelemetry object.
+    """
+    telemetry = _current.get()
+    if telemetry is None:
+        return
+    p_tok = int(prompt_tokens or 0)
+    o_tok = int(output_tokens or 0)
+    t_tok = int(thinking_tokens or 0)
+    c_tok = int(cached_tokens or 0)
+    model_key = model or "unknown"
+    with telemetry._lock:
+        telemetry.llm_calls += 1
+        telemetry.prompt_tokens += p_tok
+        telemetry.output_tokens += o_tok
+        telemetry.thinking_tokens += t_tok
+        telemetry.cached_tokens += c_tok
+        bucket = telemetry.by_model.get(model_key)
+        if bucket is None:
+            bucket = {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "cached_tokens": 0,
+            }
+            telemetry.by_model[model_key] = bucket
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += p_tok
+        bucket["output_tokens"] += o_tok
+        bucket["thinking_tokens"] += t_tok
+        bucket["cached_tokens"] += c_tok
+
+
+def record_embed_usage(input_chars: int) -> None:
+    """Accumulates one Gemini embedContent call (which returns no usageMetadata)."""
+    telemetry = _current.get()
+    if telemetry is None:
+        return
+    chars = max(0, int(input_chars or 0))
+    with telemetry._lock:
+        telemetry.embed_calls += 1
+        telemetry.embed_chars += chars
+
+
+def tokens_snapshot(telemetry: RequestTelemetry | None) -> dict[str, Any] | None:
+    """Thread-safe snapshot of accumulated LLM/embedding usage, or None when no call occurred."""
+    if telemetry is None:
+        return None
+    with telemetry._lock:
+        if telemetry.llm_calls == 0 and telemetry.embed_calls == 0:
+            return None
+        return {
+            "llm_calls": telemetry.llm_calls,
+            "embed_calls": telemetry.embed_calls,
+            "embed_chars": telemetry.embed_chars,
+            "prompt_tokens": telemetry.prompt_tokens,
+            "output_tokens": telemetry.output_tokens,
+            "thinking_tokens": telemetry.thinking_tokens,
+            "cached_tokens": telemetry.cached_tokens,
+            "by_model": {m: dict(stats) for m, stats in telemetry.by_model.items()},
+        }
+
+
 def finish_request(outcome: str, error: BaseException | None = None) -> None:
     """Emits the END line. `outcome` is "ok", "cancelled" (the client went away), or "error".
 
@@ -213,6 +321,9 @@ def finish_request(outcome: str, error: BaseException | None = None) -> None:
     telemetry = _current.get()
     if telemetry is None:
         return
+    with telemetry._lock:
+        stages = dict(telemetry.stage_seconds) or None
+        stage_counts = {k: v for k, v in telemetry.stage_counts.items() if v > 1} or None
     payload: dict[str, Any] = {
         "request_id": telemetry.request_id,
         "user": telemetry.user_hash,
@@ -228,10 +339,11 @@ def finish_request(outcome: str, error: BaseException | None = None) -> None:
         "is_fallback_answer": telemetry.is_fallback_answer,
         "guard_tripped": telemetry.guard_tripped,
         "rule9": telemetry.rule9,
+        "tokens": tokens_snapshot(telemetry),
         "context_unavailable": telemetry.context_unavailable,
         "history_saved": telemetry.history_saved,
-        "stages": telemetry.stage_seconds or None,
-        "stage_counts": {k: v for k, v in telemetry.stage_counts.items() if v > 1} or None,
+        "stages": stages,
+        "stage_counts": stage_counts,
         "seconds_since_process_start": telemetry.seconds_since_process_start,
         "first_request_after_boot": telemetry.first_request_after_boot,
     }

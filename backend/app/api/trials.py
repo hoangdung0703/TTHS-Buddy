@@ -52,6 +52,7 @@ from app.models.trial_api import (
     TrialSessionEvent,
     TrialTurnRequest,
 )
+from app.services.llm_usage_service import record_usage_event
 from app.services.trial_case_service import CaseGenerationFailed, create_case, load_pack_for_crime
 from app.services.trial_clerk import (
     CLERK_SECTIONS,
@@ -239,7 +240,8 @@ def _log_calls(recorder: TrialCallRecorder) -> None:
         logger.info("TRIAL_CALLS %s", json.dumps([
             {"type": r.call_type, "slot": r.slot, "attempt": r.attempt, "latency": r.latency_seconds,
              "prompt": r.prompt_tokens, "output": r.output_tokens, "thinking": r.thinking_tokens,
-             "cached": r.cached_tokens, "accepted": r.accepted, "violations": r.guard_violations[:8]}
+             "cached": r.cached_tokens, "accepted": r.accepted, "violations": r.guard_violations[:8],
+             "model": r.model}
             for r in recorder.records], ensure_ascii=False))
 
 
@@ -268,7 +270,7 @@ async def _summarise_and_store(repo: TrialRepository, user_id: str, session_id: 
 
 
 async def run_ai_stream(repo: TrialRepository, user_id: str, session_id: str, ctx: TrialContext,
-                        first_events: list[str]) -> AsyncIterator[str]:
+                        first_events: list[str], supabase_client=None) -> AsyncIterator[str]:
     """Runs every AI turn owed, persisting and emitting each one, until it is the student's turn.
     Releases the generation lock on every exit path - synchronously in `finally`, because a
     cancelled stream cannot await anything there (same reason notes.py stores synchronously)."""
@@ -320,6 +322,8 @@ async def run_ai_stream(repo: TrialRepository, user_id: str, session_id: str, ct
         except Exception:  # noqa: BLE001 - an expired lock frees itself after GENERATION_LOCK_SECONDS
             logger.warning("Trial lock release failed; it expires on its own")
         _log_calls(ctx.recorder)
+        usage_client = supabase_client if supabase_client is not None else getattr(repo, "client", None)
+        record_usage_event(usage_client, telemetry.current(), outcome)
         telemetry.finish_request(outcome, failure)
 
 
@@ -411,11 +415,15 @@ async def create_trial(body: TrialCreateRequest, request: Request,
                 await run_ai_turn(ctx)
 
             def write() -> str:
+                actual_case_model = next(
+                    (r.model for r in reversed(recorder.records) if r.call_type == "case_generation" and r.model),
+                    getattr(settings, "trial_case_model", None) or settings.gemini_chat_model,
+                )
                 case_id = repo.insert_case({
                     "user_id": user_id, "crime_key": body.crime_key,
                     "case_schema_version": creation.case.schema_version,
                     "case_json": creation.case.model_dump(mode="json"), "case_hash": creation.case_hash,
-                    "legal_pack": creation.pack.to_payloads(), "generation_model": settings.gemini_chat_model,
+                    "legal_pack": creation.pack.to_payloads(), "generation_model": actual_case_model,
                     "generation_attempts": creation.attempts,
                 })
                 try:
@@ -430,6 +438,7 @@ async def create_trial(body: TrialCreateRequest, request: Request,
                 return session_id
 
             session_id = await asyncio.shield(asyncio.to_thread(write))
+            telemetry.set_trial_session_id(session_id)
             yield _sse_format("session", TrialSessionEvent(session_id=session_id, title=creation.case.draft.title))
             for event in _events_for(ctx.transcript, ctx):
                 yield event
@@ -450,6 +459,8 @@ async def create_trial(body: TrialCreateRequest, request: Request,
             yield _sse_format("error", ChatStreamErrorEvent(message=CREATE_FAILED_TEXT))
         finally:
             _log_calls(recorder)
+            usage_client = getattr(repo, "client", None) or getattr(request.app.state, "supabase_client", None)
+            record_usage_event(usage_client, telemetry.current(), outcome)
             telemetry.finish_request(outcome, failure)
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -527,11 +538,15 @@ async def trial_turn(session_id: uuid.UUID, body: TrialTurnRequest, request: Req
     if student_utterances:
         await asyncio.to_thread(repo.insert_utterances, utterance_rows(student_utterances, sid, user_id))
 
-    telemetry.start_request(user_id, source="trial")
+    telemetry.start_request(user_id, source="trial", trial_session_id=sid)
     telemetry.set_path("trial_buffer")
     _log_turn(ctx, student_utterances, body.action, len(body.text or ""))
     first = _events_for(student_utterances, ctx)
-    return StreamingResponse(run_ai_stream(repo, user_id, sid, ctx, first), media_type="text/event-stream")
+    usage_client = getattr(repo, "client", None) or getattr(request.app.state, "supabase_client", None)
+    return StreamingResponse(
+        run_ai_stream(repo, user_id, sid, ctx, first, supabase_client=usage_client),
+        media_type="text/event-stream",
+    )
 
 
 @router.post("/{session_id}/abandon")

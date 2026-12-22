@@ -10,6 +10,7 @@ from app.core.data_access import DataUnavailable
 from app.core.logging import get_logger, log_exception_without_message
 from app.core.rate_limit import DEFAULT_RATE_LIMIT, LLM_ROUTE_RATE_LIMIT, limiter
 from app.core.request_telemetry import (
+    current as current_telemetry,
     finish_request,
     mark_context_unavailable,
     set_history_saved,
@@ -40,6 +41,7 @@ from app.services.chat_log_service import (
     rename_conversation,
 )
 from app.services.chat_suggestions_service import load_static_suggestions
+from app.services.llm_usage_service import record_usage_event
 from app.services.query_understanding_service import rewrite_question
 from app.services.rag_service import STATUS_READING_QUESTION, RagAnswer, stream_answer_question
 
@@ -304,6 +306,7 @@ async def query_chat(
                     supabase_client, current_user.user_id, conversation_id, body.question,
                     rewritten_question, result
                 ))
+            record_usage_event(supabase_client, current_telemetry(), outcome)
             # Emitted last, after the history write, so the END line can say whether the turn was
             # actually saved. It used to be emitted before the write, which made a failed save
             # visible only as a separate traceback.

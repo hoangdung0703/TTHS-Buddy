@@ -24,6 +24,7 @@ class CallRecord:
     thinking_level: str | None
     guard_violations: list[str] = field(default_factory=list)
     accepted: bool = True
+    model: str = ""
 
 
 @dataclass
@@ -41,7 +42,7 @@ class TrialCallRecorder:
             call_type=call_type, slot=slot, attempt=attempt, latency_seconds=round(result.latency_seconds, 3),
             prompt_tokens=result.prompt_tokens, output_tokens=result.output_tokens,
             thinking_tokens=result.thinking_tokens, cached_tokens=result.cached_tokens,
-            thinking_level=thinking_level,
+            thinking_level=thinking_level, model=result.model,
         )
         self.records.append(record)
         return result, record
