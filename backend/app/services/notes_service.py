@@ -46,6 +46,14 @@ logger = get_logger(__name__)
 NOTES_TABLE = "user_notes"
 V1_COLUMNS = "id, title, content, tag, created_at, updated_at"
 V2_COLUMNS = V1_COLUMNS + ", chapter, cited_articles"
+V3_COLUMNS = V2_COLUMNS + ", is_pinned, pinned_at"
+PIN_COLUMNS = "is_pinned, pinned_at"
+DEFAULT_SORT = "updated_at"
+VALID_SORTS = frozenset({"updated_at", "created_at", "title"})
+
+
+class NotesPinUnavailable(Exception):
+    """Raised when a caller attempts to pin/unpin a note before migration 0018 is applied."""
 
 # chapter filter value meaning "notes with no chapter".
 CHAPTER_NONE = "none"
@@ -108,7 +116,22 @@ def derived_fields(title: str | None, content: str, tag: str | None,
 def _with_v1_defaults(row: dict[str, Any]) -> dict[str, Any]:
     row.setdefault("chapter", None)
     row.setdefault("cited_articles", None)
+    if row.get("is_pinned") is None:
+        row["is_pinned"] = False
+    row.setdefault("pinned_at", None)
     return row
+
+
+def _apply_sort(query, sort: str, *, include_pin: bool):
+    if include_pin:
+        query = query.order("is_pinned", desc=True).order("pinned_at", desc=True, nullsfirst=False)
+    if sort == "created_at":
+        query = query.order("created_at", desc=True)
+    elif sort == "title":
+        query = query.order("title", desc=False, nullsfirst=False)
+    else:
+        query = query.order("updated_at", desc=True)
+    return query.order("id", desc=True)
 
 
 def _run_v2(v2: Callable[[], Any], v1: Callable[[], Any], what: str) -> tuple[Any, bool]:
@@ -124,6 +147,25 @@ def _run_v2(v2: Callable[[], Any], v1: Callable[[], Any], what: str) -> tuple[An
         return v1().execute(), False
 
 
+def _run_v3(v3: Callable[[], Any], v2: Callable[[], Any], v1: Callable[[], Any], what: str) -> tuple[Any, int]:
+    """Runs v3 (0018) -> v2 (0015) -> v1 (0010) on missing-schema errors. Returns (response, tier)."""
+    try:
+        return v3().execute(), 3
+    except Exception as error:
+        if not is_missing_schema(error):
+            raise
+        logger.warning("%s: user_notes pin columns do not exist yet (migration 0018 not applied) - "
+                       "falling back to v2 columns", what)
+    try:
+        return v2().execute(), 2
+    except Exception as error:
+        if not is_missing_schema(error):
+            raise
+        logger.warning("%s: user_notes v2 columns do not exist yet (migration 0015 not applied) - "
+                       "using the 0010 columns", what)
+        return v1().execute(), 1
+
+
 @dataclass
 class NotesPage:
     notes: list[dict[str, Any]] = field(default_factory=list)
@@ -133,29 +175,38 @@ class NotesPage:
 
 
 def list_notes(supabase_client: Client, user_id: str, *, q: str | None = None, chapter: str | None = None,
-               limit: int | None = None, offset: int = 0) -> NotesPage:
-    """Newest first. `q`: every word must appear in title/tag/content, ignoring case and diacritics.
-    `chapter`: a chương number, or CHAPTER_NONE for notes without one. `limit` None = the legacy
-    call (up to LEGACY_LIST_CAP notes)."""
+               sort: str = DEFAULT_SORT, limit: int | None = None, offset: int = 0) -> NotesPage:
+    """Pinned notes first (pinned_at desc), then by `sort` (updated_at desc, created_at desc, or
+    title asc), tie-broken by id desc. `q`: every word must appear in title/tag/content, ignoring
+    case and diacritics. `chapter`: a chương number, or CHAPTER_NONE for notes without one. `limit`
+    None = the legacy call (up to LEGACY_LIST_CAP notes)."""
     size = limit if limit is not None else LEGACY_LIST_CAP
     words = search_words(q)
 
-    def v2_query():
-        query = supabase_client.table(NOTES_TABLE).select(V2_COLUMNS).eq("user_id", user_id)
-        for word in words:
-            query = query.ilike("search_text", f"%{word}%")
-        if chapter == CHAPTER_NONE:
-            query = query.is_("chapter", "null")
-        elif chapter:
-            query = query.eq("chapter", chapter)
-        # range() is inclusive at both ends: size + 1 rows tells whether there is a next page.
-        return query.order("updated_at", desc=True).order("id", desc=True).range(offset, offset + size)
+    def filtered_query(columns: str, *, include_pin: bool):
+        def build():
+            query = supabase_client.table(NOTES_TABLE).select(columns).eq("user_id", user_id)
+            for word in words:
+                query = query.ilike("search_text", f"%{word}%")
+            if chapter == CHAPTER_NONE:
+                query = query.is_("chapter", "null")
+            elif chapter:
+                query = query.eq("chapter", chapter)
+            # range() is inclusive at both ends: size + 1 rows tells whether there is a next page.
+            return _apply_sort(query, sort, include_pin=include_pin).range(offset, offset + size)
+        return build
 
     def v1_query():
-        return (supabase_client.table(NOTES_TABLE).select(V1_COLUMNS).eq("user_id", user_id)
-                .order("updated_at", desc=True).order("id", desc=True).range(0, LEGACY_LIST_CAP - 1))
+        query = supabase_client.table(NOTES_TABLE).select(V1_COLUMNS).eq("user_id", user_id)
+        return _apply_sort(query, sort, include_pin=False).range(0, LEGACY_LIST_CAP - 1)
 
-    response, v2_ok = _run_v2(v2_query, v1_query, "List notes")
+    response, tier = _run_v3(
+        filtered_query(V3_COLUMNS, include_pin=True),
+        filtered_query(V2_COLUMNS, include_pin=False),
+        v1_query,
+        "List notes",
+    )
+    v2_ok = tier >= 2
     rows = [_with_v1_defaults(r) for r in (response.data or [])]
     if not v2_ok:
         # Before 0015 there is no search_text and no chapter: filter here, over at most
@@ -178,7 +229,7 @@ def get_note(supabase_client: Client, user_id: str, note_id: uuid.UUID) -> dict[
         return lambda: (supabase_client.table(NOTES_TABLE).select(columns)
                         .eq("user_id", user_id).eq("id", str(note_id)).limit(1))
 
-    response, _ = _run_v2(query(V2_COLUMNS), query(V1_COLUMNS), "Get note")
+    response, _ = _run_v3(query(V3_COLUMNS), query(V2_COLUMNS), query(V1_COLUMNS), "Get note")
     rows = response.data or []
     return _with_v1_defaults(rows[0]) if rows else None
 
@@ -213,6 +264,83 @@ def update_note(supabase_client: Client, user_id: str, note_id: uuid.UUID, title
                         .eq("user_id", user_id).eq("id", str(note_id)))
 
     response, _ = _run_v2(update(v2_row), update(base), "Update note")
+    rows = response.data or []
+    return _with_v1_defaults(rows[0]) if rows else None
+
+
+def patch_note(
+    supabase_client: Client,
+    user_id: str,
+    note_id: uuid.UUID,
+    *,
+    title: str | None = UNSET,
+    content: str | None = UNSET,
+    tag: str | None = UNSET,
+    chapter: str | None = UNSET,
+    is_pinned: bool | None = UNSET,
+    catalog: NotesCatalog | None = None,
+) -> dict[str, Any] | None:
+    """Partially updates a note (ownership enforced via user_id + note_id, returning None -> 404).
+    Toggling `is_pinned` alone leaves `updated_at` untouched. Raises NotesPinUnavailable when
+    `is_pinned` is requested before migration 0018 is applied."""
+    existing = get_note(supabase_client, user_id, note_id)
+    if existing is None:
+        return None
+
+    now = datetime.now(timezone.utc).isoformat()
+    base: dict[str, Any] = {}
+    v2_extra: dict[str, Any] = {}
+
+    content_changed = any(val is not UNSET for val in (title, content, tag, chapter))
+    if content_changed:
+        new_title = existing.get("title") if title is UNSET else title
+        new_content = existing["content"] if content is UNSET else content
+        new_tag = existing.get("tag") if tag is UNSET else tag
+        if title is not UNSET:
+            base["title"] = title
+        if content is not UNSET:
+            base["content"] = content
+        if tag is not UNSET:
+            base["tag"] = tag
+        base["updated_at"] = now
+        v2_extra.update(derived_fields(new_title, new_content, new_tag, catalog))
+        if chapter is not UNSET:
+            v2_extra["chapter"] = chapter
+
+    pin_extra: dict[str, Any] = {}
+    if is_pinned is not UNSET:
+        pin_extra["is_pinned"] = is_pinned
+        pin_extra["pinned_at"] = now if is_pinned else None
+
+    def run_update(payload: dict[str, Any]):
+        return (
+            supabase_client.table(NOTES_TABLE)
+            .update(payload)
+            .eq("user_id", user_id)
+            .eq("id", str(note_id))
+            .execute()
+        )
+
+    if pin_extra:
+        full_payload = {**base, **v2_extra, **pin_extra}
+        try:
+            response = run_update(full_payload)
+        except Exception as error:
+            if not is_missing_schema(error):
+                raise
+            if not schema_available(supabase_client, NOTES_TABLE, PIN_COLUMNS):
+                logger.warning("Patch note pin: pin columns do not exist yet (migration 0018 not applied)")
+                raise NotesPinUnavailable() from error
+            # Pin columns exist, only v2 columns are missing: retry without v2_extra.
+            response = run_update({**base, **pin_extra})
+        rows = response.data or []
+        return _with_v1_defaults(rows[0]) if rows else None
+
+    response, _ = _run_v2(
+        lambda: supabase_client.table(NOTES_TABLE).update({**base, **v2_extra}).eq("user_id", user_id).eq("id", str(note_id)),
+        lambda: supabase_client.table(NOTES_TABLE).update(base).eq("user_id", user_id).eq("id", str(note_id)),
+        "Patch note",
+    )
     rows = response.data or []
     return _with_v1_defaults(rows[0]) if rows else None
 

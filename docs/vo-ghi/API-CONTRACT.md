@@ -24,9 +24,12 @@ Tiêu đề tự động: làm ở frontend, backend không đổi gì về `tit
 | 429 | `note_quiz_daily_limit` / `note_quiz_global_daily_limit` | vượt hạn mức tạo trắc nghiệm từ ghi chú trong ngày (mục 10) |
 | 502 | `note_quiz_generation_failed` | sau tối đa 1 lần sinh lại vẫn còn dưới 3 câu đạt guard (mục 10) |
 | 503 | `note_quiz_unavailable` / `note_quiz_corpus_unavailable` | chưa chạy migration 0017 hoặc Qdrant không đọc được (mục 10) |
+| 503 | `notes_pin_unavailable` | yêu cầu đổi `is_pinned` qua `PATCH /api/notes/{note_id}` khi chưa chạy migration 0018 (mục 5) |
 | 503 / 500 | `data_unavailable` / `data_read_failed` | Supabase lỗi |
 
 **Khi migration 0015 chưa chạy** (`features.note_fields` / `features.ai_history` = `false` ở mục 1): mọi route vẫn chạy. `chapter`, `cited_articles`, `suggested_chapter` trả `null`; lưu `chapter` không báo lỗi nhưng không được giữ; tìm `q` vẫn đúng (lọc trong backend); lọc `chapter=<số>` trả rỗng; lịch sử hỏi AI không được lưu, `GET` lịch sử trả `available: false`. Sau khi chạy migration, backend tự nhận, không cần khởi động lại.
+
+**Khi migration 0018 chưa chạy** (cột `is_pinned`, `pinned_at` chưa có trên `user_notes`): `GET /api/notes` (kể cả `sort`), `GET /api/notes/{id}`, tạo/sửa ghi chú thông thường (`POST`/`PUT`/`PATCH` không có `is_pinned`) vẫn trả `200`/`201` bình thường với `is_pinned: false`, `pinned_at: null`. Riêng `PATCH /api/notes/{note_id}` có `is_pinned` trả `503 notes_pin_unavailable`. Sau khi chạy migration 0018, backend tự nhận mà không cần khởi động lại.
 
 **Dữ liệu sinh viên**: backend không ghi log nội dung ghi chú, câu hỏi, câu trả lời, đoạn chọn. Đoạn bôi đen (`passage`) không bao giờ được lưu.
 
@@ -67,7 +70,9 @@ Danh mục chương BLTTHS (lấy từ corpus, không viết tay), cờ tính n�
     { "document": "BLHS", "law_version": "BLHS - Văn bản hợp nhất năm 2025",
       "dieu_number": "173", "dieu_title": "Tội trộm cắp tài sản", "chapter": null }
   ],
-  "suggested_chapter": "VII"
+  "suggested_chapter": "VII",
+  "is_pinned": false,
+  "pinned_at": null
 }
 ```
 
@@ -76,6 +81,8 @@ Danh mục chương BLTTHS (lấy từ corpus, không viết tay), cờ tính n�
 | `chapter` | `string \| null` | Chương người dùng **tự chọn** (số La Mã từ mục 1). `null` = chưa xếp chương. |
 | `cited_articles` | `array \| null` | Các Điều BLTTHS/BLHS ghi chú nhắc tới **và có thật trong corpus**, theo thứ tự xuất hiện, không trùng cặp (văn bản, Điều), tối đa 60. `null` = chưa tính được (Qdrant lỗi lúc lưu, hoặc migration chưa chạy); backend tự tính lại ở lần đọc danh sách sau. `[]` = không nhắc Điều nào. |
 | `suggested_chapter` | `string \| null` | Gợi ý bằng code: chương chứa nhiều Điều BLTTHS nhất trong `cited_articles` (hòa thì lấy chương nhắc trước). Chỉ là gợi ý: **không bao giờ tự gán** vào `chapter`. `null` khi không nhắc Điều BLTTHS nào. |
+| `is_pinned` | `boolean` | Ghi chú có đang được ghim lên đầu danh sách hay không (migration 0018; mặc định `false` trước khi áp migration). |
+| `pinned_at` | `string \| null` | Thời điểm ISO UTC khi ghim ghi chú; `null` khi chưa ghim hoặc đã bỏ ghim. |
 
 Cách tách Điều (`cited_articles`): bộ tách trích dẫn dùng chung với Rule 9.
 - "Điều 117 BLTTHS", "khoản 2 Điều 118 Bộ luật Tố tụng hình sự", "Điều 51, 52 BLHS" đều nhận được.
@@ -92,10 +99,11 @@ Query (đều tùy chọn):
 |---|---|---|
 | `q` | ≤ 200 ký tự | Tìm trong tiêu đề + nhãn + nội dung, **không phân biệt dấu và hoa thường** (`tam giu` khớp "Tạm giữ", `đ` = `d`). Mỗi từ phải xuất hiện (AND), ở bất kỳ đâu, kể cả giữa từ ("giu khan" khớp "tạm giữ … khẩn cấp"). Dấu câu bị bỏ qua. Tối đa 8 từ đầu được dùng. |
 | `chapter` | ≤ 8 ký tự | Số chương (`VII`) hoặc `none` = ghi chú chưa xếp chương. |
+| `sort` | `"updated_at"` \| `"created_at"` \| `"title"` | Kiểu sắp xếp (mặc định `"updated_at"`). Giá trị khác trả `422 validation_error`. |
 | `limit` | 1–100 | Cỡ trang. **Bỏ trống = cách gọi cũ**: trả tối đa 500 ghi chú. |
 | `offset` | 0–10000 | Vị trí bắt đầu. |
 
-Sắp xếp: `updated_at` mới nhất trước.
+Sắp xếp: luôn đưa ghi chú đã ghim lên đầu (`is_pinned desc, pinned_at desc nulls last`), sau đó theo `sort` (`updated_at desc`, `created_at desc`, hoặc `title asc nulls last`), hòa thì `id desc`. Trước khi chạy migration 0018, vẫn áp `sort` trên các cột sẵn có.
 
 ```json
 { "notes": [ /* NoteOut */ ], "has_more": true, "next_offset": 20 }
@@ -118,6 +126,23 @@ Body thêm `chapter` (tùy chọn):
 - `chapter` phải là một `number` của mục 1, hoặc `null` để bỏ chương; sai thì 422 `invalid_chapter`. (Khi `features.chapters = false`, backend chỉ kiểm dạng số La Mã.)
 - **PUT không gửi trường `chapter` thì giữ nguyên chương đã lưu** (trang cũ không biết trường này). Muốn bỏ chương: gửi `"chapter": null`.
 - Trả `NoteOut` đã có `cited_articles` và `suggested_chapter` tính từ nội dung vừa lưu (không gọi LLM).
+
+### `PATCH /api/notes/{note_id}` (mới)
+
+Cập nhật từng phần ghi chú; cho phép gửi `is_pinned` độc lập hoặc kết hợp với `title`, `content`, `tag`, `chapter`:
+
+```json
+// ghim hoặc bỏ ghim riêng
+{ "is_pinned": true }
+// hoặc cập nhật kết hợp
+{ "title": "Biện pháp ngăn chặn", "chapter": "VII", "is_pinned": false }
+```
+
+- Khi `is_pinned = true`: server đặt `pinned_at = now()`; khi `is_pinned = false`: đặt `pinned_at = null`.
+- Chỉ đổi `is_pinned` không làm thay đổi `updated_at`. Khi có gửi `title`/`content`/`tag`/`chapter`, server cập nhật `updated_at`, `search_text` và `cited_articles` như `PUT`.
+- Body rỗng `{}`, `content: null`, hoặc `is_pinned: null` → `422 validation_error`. `chapter` không hợp lệ → `422 invalid_chapter`.
+- Ownership 404-not-403: ghi chú không tồn tại hoặc của người khác → `404`.
+- Nếu migration 0018 chưa chạy mà request có gửi `is_pinned` → `503 notes_pin_unavailable`. Request `PATCH` không gửi `is_pinned` vẫn trả `200` bình thường.
 
 ## 6. `POST /api/notes/analyze` (mới)
 
@@ -153,8 +178,8 @@ Ví dụ hỏi cả ghi chú (không cần bôi đen):
   "conversation_id": null }
 ```
 
-- Backend đọc ghi chú (tiêu đề + nội dung) làm "đoạn" và đối chiếu y như đoạn bôi đen: cùng prompt, cùng che Điều chưa xác thực, cùng Rule 9 theo cặp (1 lần sinh lại, vẫn sai thì câu thay thế cố định), cùng guard chép nguyên văn.
-- Giới hạn: tiêu đề + nội dung ≤ `limits.note_ask_max_chars` (3000, bằng giới hạn đoạn bôi đen; cùng cỡ prompt, cùng độ trễ đã đo). Dài hơn: **422 `note_too_long`**, mô hình không được gọi. Giao diện nên: tắt nút "Hỏi AI cả ghi chú" khi `title.length + 1 + content.length > 3000` (khi không có tiêu đề: `content.length > 3000`) và nhắc "Ghi chú dài quá 3000 ký tự. Hãy bôi đen phần muốn kiểm tra." Câu trả lời vẫn gọi phần được kiểm là "đoạn bạn chọn" (prompt không đổi).
+- Backend đọc ghi chú (tiêu đề + nội dung) và đối chiếu theo cùng cơ chế an toàn như đoạn bôi đen (che Điều chưa xác thực, Rule 9 theo cặp, 1 lần sinh lại, guard chép nguyên văn), nhưng dùng khung prompt và câu dự phòng gọi là **"ghi chú của bạn"** (thay vì `"đoạn bạn chọn"` như ở `scope = "selection"`).
+- Giới hạn: tiêu đề + nội dung ≤ `limits.note_ask_max_chars` (3000, bằng giới hạn đoạn bôi đen; cùng cỡ prompt, cùng độ trễ đã đo). Dài hơn: **422 `note_too_long`**, mô hình không được gọi. Giao diện nên: tắt nút "Hỏi AI cả ghi chú" khi `title.length + 1 + content.length > 3000` (khi không có tiêu đề: `content.length > 3000`) và nhắc "Ghi chú dài quá 3000 ký tự. Hãy bôi đen phần muốn kiểm tra."
 - Tần suất: cùng route, cùng 10/phút.
 - Request không có `note_id` chạy y hệt trước (không đọc thêm gì).
 
@@ -183,6 +208,7 @@ Ví dụ hỏi cả ghi chú (không cần bôi đen):
 - `answer` là đúng câu trả lời sinh viên đã thấy (sau Rule 9). `citations` cùng dạng chip của Chat.
 - `scope = "selection"`: chỉ lưu là đã hỏi một đoạn; **nội dung đoạn không được lưu**.
 - Mục mới xuất hiện sau sự kiện `done` của `/ask`: gọi lại `GET` này sau `done`.
+- **Trần lưu trữ: tối đa 50 mục mới nhất cho mỗi cặp `(user_id, note_id)`**. Sau mỗi lần lưu thành công, backend tự xóa (prune) các mục cũ nhất vượt quá 50 (fail-open: nếu bước xóa lỗi chỉ ghi log cảnh báo ngắn, không ảnh hưởng câu trả lời).
 - `available: false` (migration chưa chạy): `items` rỗng, ẩn khung lịch sử.
 
 ### `DELETE /api/notes/{note_id}/ai-history/{item_id}`
@@ -197,6 +223,7 @@ Ví dụ hỏi cả ghi chú (không cần bôi đen):
 
 - `backend/migrations/0015_user_notes_v2.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.chapter`, `search_text`, `cited_articles`, hai chỉ mục; bảng `user_note_ai_history` (RLS bật, không policy). Ghi chú lưu trước migration được backend tự bù `search_text` và `cited_articles` ở lần đọc danh sách đầu tiên (không đổi `updated_at`).
 - `backend/migrations/0017_note_quizzes.sql` (người dùng tự chạy trong Supabase SQL Editor): tạo `public.user_note_quizzes` (`ON DELETE CASCADE` theo `user_notes(id)`) và `public.user_note_quiz_usage_log` (không khóa ngoại cascade để xóa ghi chú không reset hạn mức ngày), cả hai bật RLS không policy. Tách biệt hoàn toàn với `quiz_attempts` và `ingestion/question_bank.json`.
+- `backend/migrations/0018_user_notes_pin.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.is_pinned` (`boolean not null default false`), `user_notes.pinned_at` (`timestamptz`) và chỉ mục `user_notes_user_pin_updated_idx` (`user_id, is_pinned desc, pinned_at desc nulls last, updated_at desc`). Giữ nguyên RLS hiện có.
 
 ## 10. Trắc nghiệm ôn tập từ ghi chú (B8-1)
 

@@ -37,6 +37,7 @@ from app.models.notes import (
     NoteChapterOut,
     NoteListResponse,
     NoteOut,
+    NotePatchRequest,
     NoteQuizDetailResponse,
     NoteQuizListResponse,
     NoteQuizQuestionOut,
@@ -48,6 +49,7 @@ from app.models.notes import (
     NotesConfigResponse,
     NotesFeatures,
     NotesLimits,
+    NoteSort,
     NoteUpsertRequest,
 )
 from app.services.chat_log_service import SOURCE_NOTES, get_recent_turns, log_chat_query
@@ -94,12 +96,14 @@ from app.services.notes_service import (
     NOTES_TABLE,
     UNSET,
     NotesPage,
+    NotesPinUnavailable,
     backfill_derived,
     create_note,
     delete_note,
     get_note,
     list_notes,
     note_text,
+    patch_note,
     schema_available,
     update_note,
 )
@@ -115,6 +119,7 @@ VIETNAM_TZ = timezone(timedelta(hours=7))
 DEFAULT_NOTE_QUIZ_DAILY_USER_LIMIT = 5
 DEFAULT_NOTE_QUIZ_GLOBAL_DAILY_LIMIT = 100
 NOTE_QUIZ_UNAVAILABLE_TEXT = "Tính năng tạo trắc nghiệm từ ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
+NOTES_PIN_UNAVAILABLE_TEXT = "Tính năng ghim ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -257,6 +262,7 @@ async def get_notes(
     request: Request,
     q: str | None = Query(default=None, max_length=200),
     chapter: str | None = Query(default=None, max_length=8),
+    sort: NoteSort = Query(default="updated_at"),
     limit: int | None = Query(default=None, ge=1, le=LIST_PAGE_MAX),
     offset: int = Query(default=0, ge=0, le=10000),
     current_user: AuthUser = Depends(require_supabase_user),
@@ -269,7 +275,8 @@ async def get_notes(
 
     def read() -> NotesPage:
         backfill_derived(supabase_client, current_user.user_id, catalog)
-        return list_notes(supabase_client, current_user.user_id, q=q, chapter=chapter, limit=limit, offset=offset)
+        return list_notes(supabase_client, current_user.user_id, q=q, chapter=chapter, sort=sort,
+                          limit=limit, offset=offset)
 
     page = await asyncio.to_thread(read)
     return NoteListResponse(notes=[_note_out(n) for n in page.notes], has_more=page.has_more,
@@ -345,6 +352,44 @@ async def update_note_route(
     chapter = body.chapter if "chapter" in body.model_fields_set else UNSET
     note = update_note(supabase_client, current_user.user_id, note_id, body.title, body.content, body.tag,
                        chapter=chapter, catalog=catalog)
+    if note is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    return _note_out(note)
+
+
+@router.patch("/{note_id}", response_model=NoteOut)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def patch_note_route(
+    note_id: uuid.UUID,
+    body: NotePatchRequest,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteOut | JSONResponse:
+    """Partial note update: supports toggling `is_pinned` independently or alongside title, content,
+    tag, and chapter. Enforces 404-not-403 ownership and returns 503 `notes_pin_unavailable` if
+    pinning is requested before migration 0018 is applied."""
+    supabase_client = request.app.state.supabase_client
+    fields = body.model_fields_set
+    needs_catalog = any(name in fields for name in ("title", "content", "tag", "chapter"))
+    catalog = await get_catalog_async(request.app.state.qdrant_client, settings.qdrant_collection) if needs_catalog else None
+    if "chapter" in fields and (invalid := _invalid_chapter(body.chapter, catalog)) is not None:
+        return invalid
+    try:
+        note = await asyncio.to_thread(
+            patch_note,
+            supabase_client,
+            current_user.user_id,
+            note_id,
+            title=body.title if "title" in fields else UNSET,
+            content=body.content if "content" in fields else UNSET,
+            tag=body.tag if "tag" in fields else UNSET,
+            chapter=body.chapter if "chapter" in fields else UNSET,
+            is_pinned=body.is_pinned if "is_pinned" in fields else UNSET,
+            catalog=catalog,
+        )
+    except NotesPinUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "notes_pin_unavailable", NOTES_PIN_UNAVAILABLE_TEXT)
     if note is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
     return _note_out(note)
@@ -699,7 +744,8 @@ async def ask_about_passage(
                     mark_context_unavailable()
 
             async for event_name, event_payload in stream_answer_about_passage(
-                body.question, passage, conversation_id, settings, qdrant_client, result, recent_turns
+                body.question, passage, conversation_id, settings, qdrant_client, result, recent_turns,
+                scope=body.scope,
             ):
                 if event_name == "citations" and context_unavailable:
                     event_payload = event_payload.model_copy(update={"context_unavailable": True})

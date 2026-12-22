@@ -426,7 +426,7 @@ class _FakeTableQuery:
         self.filters.append(lambda r: (r.get(col) or "") < val)
         return self
 
-    def order(self, col: str, desc: bool = False):
+    def order(self, col: str, desc: bool = False, nullsfirst: bool | None = None):
         self.order_col, self.order_desc = col, desc
         return self
 

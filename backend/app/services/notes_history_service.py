@@ -29,6 +29,39 @@ HISTORY_COLUMNS = "id, note_id, scope, question, answer, citations, is_fallback,
 SCOPE_SELECTION = "selection"
 SCOPE_NOTE = "note"
 HISTORY_LIST_MAX = 50
+# Maximum rows retained per (user_id, note_id); older items are pruned on write (fail-open).
+HISTORY_PER_NOTE_MAX = HISTORY_LIST_MAX
+HISTORY_PRUNE_BATCH = 500
+
+
+def _prune_excess_history(supabase_client: Client, user_id: str, note_id: uuid.UUID,
+                          keep: int = HISTORY_PER_NOTE_MAX) -> None:
+    """Deletes the oldest history rows past `keep` for this (user_id, note_id). Fail-open: a
+    failed prune is logged without exception details and never breaks the already-saved ask."""
+    try:
+        response = (
+            supabase_client.table(HISTORY_TABLE)
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("note_id", str(note_id))
+            .order("created_at", desc=True)
+            .order("id", desc=True)
+            .range(keep, keep + HISTORY_PRUNE_BATCH - 1)
+            .execute()
+        )
+        stale_ids = [row["id"] for row in (response.data or []) if row.get("id")]
+        if not stale_ids:
+            return
+        (
+            supabase_client.table(HISTORY_TABLE)
+            .delete()
+            .eq("user_id", user_id)
+            .eq("note_id", str(note_id))
+            .in_("id", stale_ids)
+            .execute()
+        )
+    except Exception:  # noqa: BLE001 - fail-open: pruning must never fail the saved ask
+        log_exception_without_message(logger, "Failed to prune excess note AI history")
 
 
 def save_ask(supabase_client: Client, user_id: str, note_id: uuid.UUID, scope: str, question: str,
@@ -46,7 +79,6 @@ def save_ask(supabase_client: Client, user_id: str, note_id: uuid.UUID, scope: s
     }
     try:
         supabase_client.table(HISTORY_TABLE).insert(row).execute()
-        return True
     except Exception as error:
         if is_missing_schema(error):
             logger.warning("Not storing note AI history: %s does not exist yet (migration 0015 not applied)",
@@ -54,6 +86,8 @@ def save_ask(supabase_client: Client, user_id: str, note_id: uuid.UUID, scope: s
         else:
             log_exception_without_message(logger, "Failed to store note AI history")
         return False
+    _prune_excess_history(supabase_client, user_id, note_id)
+    return True
 
 
 def list_history(supabase_client: Client, user_id: str, note_id: uuid.UUID,

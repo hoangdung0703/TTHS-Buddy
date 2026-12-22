@@ -32,8 +32,14 @@ except Exception as error:  # no .env in a fresh clone: app.main cannot build it
     raise unittest.SkipTest(f"app not importable here: {type(error).__name__}")
 
 from app.models.auth import AuthUser
-from app.prompts.rag_prompts import RULE9_VIOLATION_FALLBACK_ANSWER
-from app.services import notes_ask_service, rag_service
+from app.prompts.rag_prompts import (
+    NOTE_BLOCK_START,
+    NOTE_ECHO_FALLBACK_ANSWER,
+    PASSAGE_BLOCK_START,
+    PASSAGE_ECHO_FALLBACK_ANSWER,
+    RULE9_VIOLATION_FALLBACK_ANSWER,
+)
+from app.services import notes_ask_service, notes_history_service, rag_service
 from app.services.notes_catalog import (
     build_catalog,
     catalog_cache,
@@ -83,6 +89,7 @@ def load_chunks():
 
 V1_NOTE_COLUMNS = {"id", "user_id", "title", "content", "tag", "created_at", "updated_at"}
 V2_NOTE_COLUMNS = V1_NOTE_COLUMNS | {"chapter", "search_text", "cited_articles"}
+V3_NOTE_COLUMNS = V2_NOTE_COLUMNS | {"is_pinned", "pinned_at"}
 HISTORY_COLUMNS = {"id", "user_id", "note_id", "scope", "question", "answer", "citations", "is_fallback",
                    "conversation_id", "created_at"}
 
@@ -118,6 +125,11 @@ class FakeQuery:
         self.filters.append((column, lambda v, x=value: v == x))
         return self
 
+    def in_(self, column, values):
+        allowed = set(values)
+        self.filters.append((column, lambda v, xs=allowed: v in xs))
+        return self
+
     def ilike(self, column, pattern):
         needle = pattern.strip("%").lower()
         self.filters.append((column, lambda v: v is not None and needle in str(v).lower()))
@@ -134,8 +146,8 @@ class FakeQuery:
         self.filters.append((tuple(columns), None))
         return self
 
-    def order(self, column, desc=False):
-        self.orders.append((column, desc))
+    def order(self, column, desc=False, nullsfirst=None):
+        self.orders.append((column, desc, nullsfirst))
         return self
 
     def range(self, start, end):
@@ -154,8 +166,9 @@ class FakeQuery:
 
 
 class FakeSupabase:
-    def __init__(self, migrated: bool = True):
+    def __init__(self, migrated: bool = True, pin_migrated: bool | None = None):
         self.migrated = migrated
+        self.pin_migrated = migrated if pin_migrated is None else pin_migrated
         self.rows: dict[str, list[dict]] = {"user_notes": [], "user_note_ai_history": []}
         self._clock = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -164,6 +177,8 @@ class FakeSupabase:
 
     def _columns(self, table):
         if table == "user_notes":
+            if self.migrated and self.pin_migrated:
+                return V3_NOTE_COLUMNS
             return V2_NOTE_COLUMNS if self.migrated else V1_NOTE_COLUMNS
         if table == "user_note_ai_history" and self.migrated:
             return HISTORY_COLUMNS
@@ -177,7 +192,7 @@ class FakeSupabase:
         known = self._columns(q.table_name)
         used = {c for c, _ in q.filters if isinstance(c, str)} | {c for cols, _ in q.filters
                                                                   if isinstance(cols, tuple) for c in cols}
-        used |= {c for c, _ in q.orders} | set(q.columns or [])
+        used |= {c for c, _, _ in q.orders} | set(q.columns or [])
         if used - known:
             raise _api_error("42703")
         if q.payload and set(q.payload) - known:
@@ -188,6 +203,8 @@ class FakeSupabase:
             row.update({"id": str(uuid.uuid4()), "created_at": self._now()})
             if q.table_name == "user_notes":
                 row["updated_at"] = row["created_at"]
+                if "is_pinned" in known:
+                    row["is_pinned"] = False
             else:
                 row.update({"citations": [], "is_fallback": False})
             row.update(copy.deepcopy(q.payload))
@@ -205,8 +222,13 @@ class FakeSupabase:
                     self.rows["user_note_ai_history"] = [h for h in self.rows["user_note_ai_history"]
                                                          if h["note_id"] != r["id"]]
             return copy.deepcopy(matched)
-        for column, desc in reversed(q.orders):
-            matched.sort(key=lambda r: r[column] or "", reverse=desc)
+        for column, desc, nullsfirst in reversed(q.orders):
+            non_null = [r for r in matched if r[column] is not None]
+            nulls = [r for r in matched if r[column] is None]
+            non_null.sort(key=lambda r: r[column], reverse=desc)
+            # PostgREST/Postgres default: NULLS LAST for ASC, NULLS FIRST for DESC unless nullsfirst is set.
+            put_nulls_first = (desc if nullsfirst is None else nullsfirst)
+            matched = (nulls + non_null) if put_nulls_first else (non_null + nulls)
         if q.window:
             matched = matched[q.window[0]:q.window[1] + 1]
         if q.max_rows is not None:
@@ -331,9 +353,10 @@ USER_A, USER_B = "user-a", "user-b"
 
 class RouteCase(unittest.TestCase):
     migrated = True
+    pin_migrated: bool | None = None
 
     def setUp(self):
-        self.db = FakeSupabase(migrated=self.migrated)
+        self.db = FakeSupabase(migrated=self.migrated, pin_migrated=self.pin_migrated)
         self.user = USER_A
         app.dependency_overrides[require_supabase_user] = lambda: AuthUser(user_id=self.user, email=None, claims={})
         app.dependency_overrides[get_settings] = lambda: SimpleNamespace(
@@ -447,7 +470,8 @@ class NotesRoutesTest(RouteCase):
         self.db.rows["user_notes"].append({
             "id": str(uuid.uuid4()), "user_id": USER_A, "title": None, "content": "Thời hạn tạm giữ: Điều 118",
             "tag": None, "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
-            "chapter": None, "search_text": None, "cited_articles": None})
+            "chapter": None, "search_text": None, "cited_articles": None,
+            "is_pinned": False, "pinned_at": None})
         notes = self.client.get("/api/notes", params={"q": "tam giu"}).json()["notes"]
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0]["cited_articles"][0]["dieu_number"], "118")
@@ -624,6 +648,182 @@ class BeforeMigrationTest(RouteCase):
         self.assertEqual(self.answer_of(response), "Đoạn bạn chọn khớp với Điều 13 BLTTHS.")
         self.assertEqual(self.client.delete(f"/api/notes/{note['id']}/ai-history/{uuid.uuid4()}").status_code, 404)
         self.assertEqual(self.client.delete(f"/api/notes/{note['id']}").status_code, 204)
+
+
+class NotesAskScopeWordingTest(RouteCase):
+    def test_scope_note_vs_selection_prompt_and_echo_fallback(self):
+        long_text = "Theo Điều 13 Bộ luật Tố tụng hình sự, người bị buộc tội được coi là không có tội. " * 4
+        note = self.create(long_text, title="Nguyên tắc suy đoán vô tội")
+
+        # scope="note" uses "ghi chú của bạn" in system/user prompts and note echo fallback.
+        note_model = FakeModel(long_text)
+        note_resp = self.ask(note_model, {"question": "Đúng không?", "scope": "note", "note_id": note["id"]})
+        self.assertEqual(note_resp.status_code, 200)
+        sys_note, usr_note = note_model.calls[0]
+        self.assertIn("ghi chú của bạn", sys_note)
+        self.assertNotIn("đoạn bạn chọn", sys_note.casefold())
+        self.assertIn(NOTE_BLOCK_START, usr_note)
+        self.assertNotIn(PASSAGE_BLOCK_START, usr_note)
+        self.assertEqual(self.answer_of(note_resp), NOTE_ECHO_FALLBACK_ANSWER)
+
+        # scope="selection" keeps "đoạn bạn chọn" and passage echo fallback.
+        sel_model = FakeModel(long_text)
+        sel_resp = self.ask(sel_model, {"question": "Đúng không?", "passage": long_text, "note_id": note["id"]})
+        self.assertEqual(sel_resp.status_code, 200)
+        sys_sel, usr_sel = sel_model.calls[0]
+        self.assertIn("đoạn bạn chọn", sys_sel)
+        self.assertIn(PASSAGE_BLOCK_START, usr_sel)
+        self.assertNotIn(NOTE_BLOCK_START, usr_sel)
+        self.assertEqual(self.answer_of(sel_resp), PASSAGE_ECHO_FALLBACK_ANSWER)
+
+
+class NotesHistoryPruneTest(RouteCase):
+    def test_save_ask_prunes_oldest_past_50_per_note_only(self):
+        note_a = self.create("Ghi chú A về Điều 13")
+        note_b = self.create("Ghi chú B về Điều 13")
+        ans = rag_service.RagAnswer(answer="Khớp Điều 13 BLTTHS.", citations=[], related_articles=[],
+                                    suggested_followups=[], is_fallback=False, retrieved_chunks=[],
+                                    used_academic_reference=False)
+        # Seed 1 item on note_b to confirm pruning never touches another note.
+        notes_history_service.save_ask(self.db, USER_A, uuid.UUID(note_b["id"]), "selection", "Q-B", ans, uuid.uuid4())
+        for i in range(55):
+            ok = notes_history_service.save_ask(
+                self.db, USER_A, uuid.UUID(note_a["id"]), "note", f"Q-{i}", ans, uuid.uuid4()
+            )
+            self.assertTrue(ok)
+        rows_a = [r for r in self.db.rows["user_note_ai_history"] if r["note_id"] == note_a["id"]]
+        rows_b = [r for r in self.db.rows["user_note_ai_history"] if r["note_id"] == note_b["id"]]
+        self.assertEqual(len(rows_a), 50)
+        self.assertEqual(len(rows_b), 1)
+        kept = {r["question"] for r in rows_a}
+        self.assertEqual(kept, {f"Q-{i}" for i in range(5, 55)})
+
+    def test_prune_failure_is_fail_open(self):
+        note = self.create("Ghi chú Điều 13")
+        ans = rag_service.RagAnswer(answer="Khớp.", citations=[], related_articles=[], suggested_followups=[],
+                                    is_fallback=False, retrieved_chunks=[], used_academic_reference=False)
+        with mock.patch.object(notes_history_service, "_prune_excess_history",
+                               wraps=notes_history_service._prune_excess_history):
+            orig_table = self.db.table
+
+            def flaky_table(name):
+                query = orig_table(name)
+                orig_select = query.select
+
+                def failing_select(cols):
+                    if name == notes_history_service.HISTORY_TABLE and cols == "id":
+                        raise RuntimeError("transient prune error")
+                    return orig_select(cols)
+
+                query.select = failing_select
+                return query
+
+            with mock.patch.object(self.db, "table", side_effect=flaky_table):
+                ok = notes_history_service.save_ask(
+                    self.db, USER_A, uuid.UUID(note["id"]), "note", "Q-fail-open", ans, uuid.uuid4()
+                )
+        self.assertTrue(ok)
+        self.assertEqual(len(self.db.rows["user_note_ai_history"]), 1)
+
+
+class NotesPinAndSortTest(RouteCase):
+    def test_pin_unpin_and_sort_modes(self):
+        n_c = self.create("Nội dung C", title="C - Tạm giữ")
+        n_a = self.create("Nội dung A", title="A - Khởi tố")
+        n_b = self.create("Nội dung B", title="B - Bị can")
+        # Update n_c so its updated_at is newest while its created_at remains oldest.
+        updated_c = self.client.put(f"/api/notes/{n_c['id']}", json={"title": "C - Tạm giữ", "content": "C sửa"}).json()
+        self.assertFalse(updated_c["is_pinned"])
+        self.assertIsNone(updated_c["pinned_at"])
+
+        # Default sort = updated_at desc.
+        self.assertEqual([n["id"] for n in self.client.get("/api/notes").json()["notes"]],
+                         [n_c["id"], n_b["id"], n_a["id"]])
+        # sort=created_at desc.
+        self.assertEqual([n["id"] for n in self.client.get("/api/notes", params={"sort": "created_at"}).json()["notes"]],
+                         [n_b["id"], n_a["id"], n_c["id"]])
+        # sort=title asc.
+        self.assertEqual([n["id"] for n in self.client.get("/api/notes", params={"sort": "title"}).json()["notes"]],
+                         [n_a["id"], n_b["id"], n_c["id"]])
+        # Invalid sort -> 422.
+        self.assertEqual(self.client.get("/api/notes", params={"sort": "bad_sort"}).status_code, 422)
+
+        # Pin n_a then n_b: pinned notes come first by pinned_at desc regardless of `sort`, and updated_at stays put.
+        orig_updated_a = n_a["updated_at"]
+        pin_a = self.client.patch(f"/api/notes/{n_a['id']}", json={"is_pinned": True})
+        self.assertEqual(pin_a.status_code, 200)
+        self.assertTrue(pin_a.json()["is_pinned"])
+        self.assertIsNotNone(pin_a.json()["pinned_at"])
+        self.assertEqual(pin_a.json()["updated_at"], orig_updated_a)
+
+        # Advance clock slightly by creating/reading or directly patching n_b next (now() is real UTC, ensure distinct).
+        pin_b = self.client.patch(f"/api/notes/{n_b['id']}", json={"is_pinned": True})
+        self.assertEqual(pin_b.status_code, 200)
+        # Ensure deterministic ordering by pinned_at even if both calls land within the same microsecond.
+        for row in self.db.rows["user_notes"]:
+            if row["id"] == n_a["id"]:
+                row["pinned_at"] = "2026-12-22T10:00:00+00:00"
+            elif row["id"] == n_b["id"]:
+                row["pinned_at"] = "2026-12-22T11:00:00+00:00"
+
+        for sort_mode in ("updated_at", "created_at", "title"):
+            ids = [n["id"] for n in self.client.get("/api/notes", params={"sort": sort_mode}).json()["notes"]]
+            self.assertEqual(ids, [n_b["id"], n_a["id"], n_c["id"]], sort_mode)
+
+        # Unpin n_b -> pinned_at becomes null, drops behind pinned n_a.
+        unpin_b = self.client.patch(f"/api/notes/{n_b['id']}", json={"is_pinned": False})
+        self.assertEqual(unpin_b.status_code, 200)
+        self.assertFalse(unpin_b.json()["is_pinned"])
+        self.assertIsNone(unpin_b.json()["pinned_at"])
+        self.assertEqual([n["id"] for n in self.client.get("/api/notes", params={"sort": "title"}).json()["notes"]],
+                         [n_a["id"], n_b["id"], n_c["id"]])
+
+        # Combined PATCH with title/content/chapter + is_pinned.
+        combo = self.client.patch(
+            f"/api/notes/{n_c['id']}",
+            json={"title": "C - Mới", "content": "Điều 117 BLTTHS", "chapter": "VII", "is_pinned": True},
+        )
+        self.assertEqual(combo.status_code, 200)
+        self.assertTrue(combo.json()["is_pinned"])
+        self.assertEqual(combo.json()["chapter"], "VII")
+        self.assertEqual([c["dieu_number"] for c in combo.json()["cited_articles"]], ["117"])
+
+        # Validation & ownership on PATCH.
+        self.assertEqual(self.client.patch(f"/api/notes/{n_a['id']}", json={}).status_code, 422)
+        self.assertEqual(self.client.patch(f"/api/notes/{n_a['id']}", json={"is_pinned": None}).status_code, 422)
+        self.assertEqual(self.client.patch(f"/api/notes/{n_a['id']}", json={"content": None}).status_code, 422)
+        self.as_user(USER_B)
+        self.assertEqual(self.client.patch(f"/api/notes/{n_a['id']}", json={"is_pinned": False}).status_code, 404)
+
+
+class BeforePinMigrationTest(RouteCase):
+    migrated = True
+    pin_migrated = False
+
+    def test_v2_works_before_0018_and_pin_returns_503(self):
+        n_b = self.create("Nội dung B", title="B - Tạm giam", chapter="VII")
+        n_a = self.create("Nội dung A", title="A - Tạm giữ", chapter="VII")
+        self.assertFalse(n_a["is_pinned"])
+        self.assertIsNone(n_a["pinned_at"])
+
+        # GET list with sort modes + GET detail + normal PATCH without is_pinned all return 200.
+        self.assertEqual([n["id"] for n in self.client.get("/api/notes", params={"sort": "title"}).json()["notes"]],
+                         [n_a["id"], n_b["id"]])
+        detail = self.client.get(f"/api/notes/{n_a['id']}")
+        self.assertEqual(detail.status_code, 200)
+        self.assertFalse(detail.json()["is_pinned"])
+        normal_patch = self.client.patch(f"/api/notes/{n_a['id']}", json={"title": "A - Đã sửa"})
+        self.assertEqual(normal_patch.status_code, 200)
+        self.assertEqual(normal_patch.json()["title"], "A - Đã sửa")
+
+        # Toggling is_pinned before 0018 returns clean 503 notes_pin_unavailable.
+        pin_resp = self.client.patch(f"/api/notes/{n_a['id']}", json={"is_pinned": True})
+        self.assertEqual(pin_resp.status_code, 503)
+        self.assertEqual(pin_resp.json()["error"]["code"], "notes_pin_unavailable")
+
+        # Another user's note still returns 404 (not 503) to preserve ownership privacy.
+        self.as_user(USER_B)
+        self.assertEqual(self.client.patch(f"/api/notes/{n_a['id']}", json={"is_pinned": True}).status_code, 404)
 
 
 if __name__ == "__main__":

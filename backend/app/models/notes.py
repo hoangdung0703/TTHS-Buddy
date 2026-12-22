@@ -10,6 +10,7 @@ from app.models.chat import Citation
 
 # Generous headroom for a real study note, tight enough to block spam-sized payloads.
 NOTE_CONTENT_MAX_CHARS = 20000
+NoteSort = Literal["updated_at", "created_at", "title"]
 
 
 class NoteUpsertRequest(BaseModel):
@@ -20,6 +21,26 @@ class NoteUpsertRequest(BaseModel):
     # clear it. Leaving the field out of a PUT keeps the stored value (the pre-v2 page never sends
     # it) - see notes_service.update_note.
     chapter: str | None = Field(default=None, max_length=8)
+
+
+class NotePatchRequest(BaseModel):
+    """Partial update for PATCH /api/notes/{note_id}. Allows toggling `is_pinned` on its own or
+    alongside title/content/tag/chapter."""
+    title: str | None = Field(default=None, max_length=200)
+    content: str | None = Field(default=None, min_length=1, max_length=NOTE_CONTENT_MAX_CHARS)
+    tag: str | None = Field(default=None, max_length=100)
+    chapter: str | None = Field(default=None, max_length=8)
+    is_pinned: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_patch(self) -> "NotePatchRequest":
+        if not self.model_fields_set:
+            raise ValueError("at least one field must be provided")
+        if "content" in self.model_fields_set and self.content is None:
+            raise ValueError("content cannot be null")
+        if "is_pinned" in self.model_fields_set and self.is_pinned is None:
+            raise ValueError("is_pinned must be a boolean")
+        return self
 
 
 class CitedArticle(BaseModel):
@@ -42,6 +63,9 @@ class NoteOut(BaseModel):
     cited_articles: list[CitedArticle] | None = None
     # Computed on every read from cited_articles; never stored, never applied automatically.
     suggested_chapter: str | None = None
+    # Migration 0018 pin fields; defaults keep pre-0018 rows valid.
+    is_pinned: bool = False
+    pinned_at: str | None = None
 
 
 class NoteListResponse(BaseModel):

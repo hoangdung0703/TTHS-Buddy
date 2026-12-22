@@ -42,6 +42,7 @@ from app.models.chat import (
     ChatStreamStatusEvent,
 )
 from app.prompts.rag_prompts import (
+    NOTE_ECHO_FALLBACK_ANSWER,
     PASSAGE_ECHO_FALLBACK_ANSWER,
     RULE9_VIOLATION_FALLBACK_ANSWER,
     build_passage_user_prompt,
@@ -118,6 +119,7 @@ def build_retrieval_query(question: str, passage: str) -> str:
 async def stream_answer_about_passage(
     question: str, passage: str, conversation_id: uuid.UUID, settings: Settings,
     qdrant_client: QdrantClient, result: RagAnswer, recent_turns: list[dict[str, str]] | None = None,
+    *, scope: str = "selection",
 ) -> AsyncIterator[tuple[str, ChatStreamStatusEvent | ChatStreamAnswerDeltaEvent |
                           ChatStreamCitationsEvent | ChatStreamDoneEvent]]:
     """Yields (event_name, payload): status (retrieving) -> status (cross-checking) -> answer_delta
@@ -152,14 +154,15 @@ async def stream_answer_about_passage(
     masked_passage, masked_count = guard.mask_unverified_citations(
         passage, grounding, UNVERIFIED_PASSAGE_DIEU_PLACEHOLDER)
     telemetry.set_passage_masked_dieu(masked_count)
-    passage_block = format_passage_block(masked_passage)
+    passage_block = format_passage_block(masked_passage, scope=scope)
 
-    user_prompt = build_passage_user_prompt(question, retrieval.context_blocks, passage_block, recent_turns)
+    user_prompt = build_passage_user_prompt(question, retrieval.context_blocks, passage_block, recent_turns,
+                                            scope=scope)
     # Long = the QUESTION is long, not question + passage: a 3000-character passage would otherwise
     # route every request to the slower complex model and its step-by-step addendum, which exist
     # for multi-actor tình huống questions.
     is_long_question = len(question) > LONG_QUESTION_CHAR_THRESHOLD
-    system_prompt = build_system_prompt(is_long_question, user_passage=True)
+    system_prompt = build_system_prompt(is_long_question, user_passage=True, passage_scope=scope)
     generation_model = settings.resolved_complex_chat_model if is_long_question else settings.gemini_chat_model
     fallback_model = settings.gemini_chat_model if is_long_question else None
     first_token_timeout = LONG_QUESTION_FIRST_TOKEN_TIMEOUT_SECONDS if is_long_question else None
@@ -185,7 +188,8 @@ async def stream_answer_about_passage(
             blocks = (retrieval.context_blocks[:n_legal] + [_legal_context_block(c.payload) for c in extra]
                       + retrieval.context_blocks[n_legal:])
             return await generate(system_prompt + addendum,
-                                  build_passage_user_prompt(question, blocks, passage_block, recent_turns))
+                                  build_passage_user_prompt(question, blocks, passage_block, recent_turns,
+                                                            scope=scope))
 
         outcome = Rule9Outcome()
         async for event in _rule9_guard(answer_text, grounding, regenerate, settings, qdrant_client, outcome,
@@ -203,7 +207,7 @@ async def stream_answer_about_passage(
         if not guard_fail_closed and answer_echoes_passage(answer_text, masked_passage):
             logger.warning("Notes ask: answer copied >= %d characters of the passage verbatim; "
                            "failing closed", PASSAGE_ECHO_LIMIT_CHARS)
-            answer_text = PASSAGE_ECHO_FALLBACK_ANSWER
+            answer_text = NOTE_ECHO_FALLBACK_ANSWER if scope == "note" else PASSAGE_ECHO_FALLBACK_ANSWER
             guard_fail_closed = True
             telemetry.set_answer_flags(guard_tripped="passage_echo")
 
