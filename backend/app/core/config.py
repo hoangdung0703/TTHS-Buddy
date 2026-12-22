@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     # Optional model for mock-trial CASE GENERATION only (chặng 3H, phương án B). Unset: the case is
     # generated with GEMINI_CHAT_MODEL like every other trial call.
     trial_case_model: str | None = Field(default=None, alias="TRIAL_CASE_MODEL")
+    # B8-1: Practice quizzes generated from study notes. OFF by default (404 on every note-quiz
+    # route until explicitly enabled); allowlist mirrors TRIAL_ALLOWED_EMAILS for staged rollout.
+    note_quiz_enabled: bool = Field(default=False, alias="NOTE_QUIZ_ENABLED")
+    note_quiz_allowed_emails: str = Field(default="", alias="NOTE_QUIZ_ALLOWED_EMAILS")
+    note_quiz_daily_user_limit: int = Field(default=5, ge=0, alias="NOTE_QUIZ_DAILY_USER_LIMIT")
+    note_quiz_global_daily_limit: int = Field(default=100, ge=0, alias="NOTE_QUIZ_GLOBAL_DAILY_LIMIT")
 
     @property
     def cors_allowed_origins_list(self) -> list[str]:

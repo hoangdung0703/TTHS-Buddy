@@ -1,10 +1,12 @@
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.chat import _sse_format
 from app.core.config import Settings, get_settings
@@ -16,6 +18,8 @@ from app.core.request_telemetry import (
     finish_request,
     mark_context_unavailable,
     set_history_saved,
+    set_path,
+    stage,
     start_request,
 )
 from app.core.security import require_supabase_user
@@ -33,6 +37,13 @@ from app.models.notes import (
     NoteChapterOut,
     NoteListResponse,
     NoteOut,
+    NoteQuizDetailResponse,
+    NoteQuizListResponse,
+    NoteQuizQuestionOut,
+    NoteQuizResultOut,
+    NoteQuizSubmitRequest,
+    NoteQuizSubmitResponse,
+    NoteQuizSummaryOut,
     NotesAskRequest,
     NotesConfigResponse,
     NotesFeatures,
@@ -41,6 +52,28 @@ from app.models.notes import (
 )
 from app.services.chat_log_service import SOURCE_NOTES, get_recent_turns, log_chat_query
 from app.services.llm_usage_service import record_usage_event
+from app.services.note_quiz_repository import (
+    QUIZZES_TABLE,
+    USAGE_LOG_TABLE,
+    NoteQuizSchemaUnavailable,
+    count_global_usage_since,
+    count_user_usage_since,
+    delete_quiz,
+    get_quiz,
+    insert_quiz,
+    list_quizzes_for_note,
+    list_quizzes_for_user,
+    log_quiz_created,
+    save_quiz_submission,
+)
+from app.services.note_quiz_service import (
+    NoteQuizGenerationFailed,
+    generate_note_quiz,
+    grade_note_quiz,
+    load_legal_context_from_qdrant,
+    select_note_articles,
+    strip_answer_key,
+)
 from app.services.notes_ask_service import stream_answer_about_passage
 from app.services.notes_catalog import (
     NotesCatalog,
@@ -77,11 +110,70 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
 LIST_PAGE_MAX = 100
+QUIZ_LIST_MAX = 50
+VIETNAM_TZ = timezone(timedelta(hours=7))
+DEFAULT_NOTE_QUIZ_DAILY_USER_LIMIT = 5
+DEFAULT_NOTE_QUIZ_GLOBAL_DAILY_LIMIT = 100
+NOTE_QUIZ_UNAVAILABLE_TEXT = "Tính năng tạo trắc nghiệm từ ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status_code,
                         content=ErrorResponse(error={"code": code, "message": message}).model_dump())
+
+
+def _note_quiz_allowed_emails(settings: Settings) -> frozenset[str]:
+    raw = getattr(settings, "note_quiz_allowed_emails", "") or ""
+    return frozenset(e.strip().casefold() for e in raw.split(",") if e.strip())
+
+
+def _is_note_quiz_enabled_for_user(user: AuthUser, settings: Settings) -> bool:
+    if not getattr(settings, "note_quiz_enabled", False):
+        return False
+    allowed = _note_quiz_allowed_emails(settings)
+    if not allowed:
+        return True
+    return (user.email or "").strip().casefold() in allowed
+
+
+def _require_note_quiz_enabled(user: AuthUser, settings: Settings) -> None:
+    if not _is_note_quiz_enabled_for_user(user, settings):
+        raise StarletteHTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+
+def _today_start_utc() -> datetime:
+    local = datetime.now(VIETNAM_TZ)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
+def _quiz_summary_out(row: dict[str, Any]) -> NoteQuizSummaryOut:
+    return NoteQuizSummaryOut(
+        id=str(row["id"]),
+        note_id=str(row["note_id"]),
+        note_title=row.get("note_title_snapshot"),
+        question_count=int(row["question_count"]),
+        cited_articles=row.get("cited_articles") or [],
+        last_score=row.get("last_score"),
+        last_total=row.get("last_total"),
+        last_submitted_at=row.get("last_submitted_at"),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _quiz_detail_out(row: dict[str, Any]) -> NoteQuizDetailResponse:
+    client_questions = [NoteQuizQuestionOut(**q) for q in strip_answer_key(row.get("questions") or [])]
+    return NoteQuizDetailResponse(
+        id=str(row["id"]),
+        note_id=str(row["note_id"]),
+        note_title=row.get("note_title_snapshot"),
+        question_count=int(row["question_count"]),
+        cited_articles=row.get("cited_articles") or [],
+        questions=client_questions,
+        last_score=row.get("last_score"),
+        last_total=row.get("last_total"),
+        last_submitted_at=row.get("last_submitted_at"),
+        created_at=str(row["created_at"]),
+    )
 
 
 def _note_out(row: dict[str, Any]) -> NoteOut:
@@ -114,13 +206,29 @@ async def get_notes_config(
             log_exception_without_message(logger, "Notes schema probe failed")
             return False
 
-    note_fields, ai_history = await asyncio.gather(
-        asyncio.to_thread(probe, NOTES_TABLE, "chapter, search_text, cited_articles"),
-        asyncio.to_thread(probe, HISTORY_TABLE, "id"),
-    )
+    note_quiz_flag = _is_note_quiz_enabled_for_user(current_user, settings)
+    if note_quiz_flag:
+        note_fields, ai_history, quiz_table_ok, quiz_usage_ok = await asyncio.gather(
+            asyncio.to_thread(probe, NOTES_TABLE, "chapter, search_text, cited_articles"),
+            asyncio.to_thread(probe, HISTORY_TABLE, "id"),
+            asyncio.to_thread(probe, QUIZZES_TABLE, "id"),
+            asyncio.to_thread(probe, USAGE_LOG_TABLE, "id"),
+        )
+        note_quiz_ready = bool(quiz_table_ok and quiz_usage_ok)
+    else:
+        note_fields, ai_history = await asyncio.gather(
+            asyncio.to_thread(probe, NOTES_TABLE, "chapter, search_text, cited_articles"),
+            asyncio.to_thread(probe, HISTORY_TABLE, "id"),
+        )
+        note_quiz_ready = False
     return NotesConfigResponse(
         chapters=[NoteChapterOut(**vars(c)) for c in (catalog.chapters if catalog else [])],
-        features=NotesFeatures(chapters=catalog is not None, note_fields=note_fields, ai_history=ai_history),
+        features=NotesFeatures(
+            chapters=catalog is not None,
+            note_fields=note_fields,
+            ai_history=ai_history,
+            note_quiz=note_quiz_ready,
+        ),
         limits=NotesLimits(content_max_chars=NOTE_CONTENT_MAX_CHARS, passage_max_chars=PASSAGE_MAX_CHARS,
                            note_ask_max_chars=NOTE_ASK_MAX_CHARS, list_page_max=LIST_PAGE_MAX),
     )
@@ -166,6 +274,27 @@ async def get_notes(
     page = await asyncio.to_thread(read)
     return NoteListResponse(notes=[_note_out(n) for n in page.notes], has_more=page.has_more,
                             next_offset=page.next_offset)
+
+
+# IMPORTANT: Static `/quizzes` MUST stay registered BEFORE `/{note_id}` so FastAPI does not try to
+# parse "quizzes" as a UUID note_id.
+@router.get("/quizzes", response_model=NoteQuizListResponse)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def list_all_note_quizzes(
+    request: Request,
+    limit: int = Query(default=QUIZ_LIST_MAX, ge=1, le=QUIZ_LIST_MAX),
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteQuizListResponse | JSONResponse:
+    """B8-1: All practice quizzes generated from this user's study notes (for /quiz and /notes)."""
+    _require_note_quiz_enabled(current_user, settings)
+    try:
+        rows = await asyncio.to_thread(
+            list_quizzes_for_user, request.app.state.supabase_client, current_user.user_id, limit
+        )
+    except NoteQuizSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    return NoteQuizListResponse(quizzes=[_quiz_summary_out(r) for r in rows])
 
 
 @router.get("/{note_id}", response_model=NoteOut)
@@ -261,6 +390,247 @@ async def delete_note_ai_history_item(
                                       current_user.user_id, note_id, item_id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="History item not found")
+
+
+# --- B8-1: Per-note practice quizzes -------------------------------------------------------------
+
+@router.get("/{note_id}/quizzes", response_model=NoteQuizListResponse)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def list_note_quizzes_route(
+    note_id: uuid.UUID,
+    request: Request,
+    limit: int = Query(default=QUIZ_LIST_MAX, ge=1, le=QUIZ_LIST_MAX),
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteQuizListResponse | JSONResponse:
+    _require_note_quiz_enabled(current_user, settings)
+    supabase_client = request.app.state.supabase_client
+    if await asyncio.to_thread(get_note, supabase_client, current_user.user_id, note_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    try:
+        rows = await asyncio.to_thread(list_quizzes_for_note, supabase_client, current_user.user_id, note_id, limit)
+    except NoteQuizSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    return NoteQuizListResponse(quizzes=[_quiz_summary_out(r) for r in rows])
+
+
+@router.post("/{note_id}/quizzes", response_model=NoteQuizDetailResponse, status_code=status.HTTP_201_CREATED)
+@limiter.limit(LLM_ROUTE_RATE_LIMIT)
+async def create_note_quiz_route(
+    note_id: uuid.UUID,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteQuizDetailResponse | JSONResponse:
+    """B8-1: Generates a 4-choice practice quiz strictly grounded in the articles cited by this note."""
+    _require_note_quiz_enabled(current_user, settings)
+    supabase_client = request.app.state.supabase_client
+    qdrant_client = request.app.state.qdrant_client
+    user_id = current_user.user_id
+
+    note_row = await asyncio.to_thread(get_note, supabase_client, user_id, note_id)
+    if note_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+
+    catalog = await get_catalog_async(qdrant_client, settings.qdrant_collection)
+    if catalog is None:
+        return _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "note_quiz_corpus_unavailable",
+            "Không đọc được văn bản điều luật lúc này. Bạn vui lòng thử lại sau.",
+        )
+
+    combined = note_text(note_row.get("title"), note_row.get("content") or "")
+    selected = select_note_articles(combined, catalog)
+    if not selected:
+        return _error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "note_no_articles",
+            "Ghi chú chưa nhắc tới Điều luật BLTTHS hoặc BLHS nào có trong hệ thống. "
+            "Hãy nêu ít nhất 1 Điều luật rồi thử lại.",
+        )
+
+    # Fail-closed daily quota check (mirrors mock_trial_usage_log).
+    today_utc = _today_start_utc()
+    try:
+        user_used = await asyncio.to_thread(count_user_usage_since, supabase_client, user_id, today_utc)
+        global_used = await asyncio.to_thread(count_global_usage_since, supabase_client, today_utc)
+    except (NoteQuizSchemaUnavailable, DataUnavailable):
+        logger.warning("Note quiz usage log unreadable (is migration 0017 run?); creation refused")
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+
+    user_limit = getattr(settings, "note_quiz_daily_user_limit", DEFAULT_NOTE_QUIZ_DAILY_USER_LIMIT)
+    global_limit = getattr(settings, "note_quiz_global_daily_limit", DEFAULT_NOTE_QUIZ_GLOBAL_DAILY_LIMIT)
+    if user_used >= user_limit:
+        return _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "note_quiz_daily_limit",
+            f"Mỗi ngày chỉ tạo được tối đa {user_limit} bộ câu hỏi trắc nghiệm từ ghi chú.",
+        )
+    if global_used >= global_limit:
+        logger.warning("Note quiz global daily limit reached")
+        return _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "note_quiz_global_daily_limit",
+            "Hôm nay hệ thống đã tạo đủ số bộ câu hỏi từ ghi chú cho phép. Bạn vui lòng quay lại vào ngày mai.",
+        )
+
+    start_request(user_id, source=SOURCE_NOTES, passage_chars=len(combined))
+    set_path("notes_quiz")
+    outcome, failure = "ok", None
+    try:
+        with stage("legal_pack"):
+            legal_context = await load_legal_context_from_qdrant(selected, settings, qdrant_client)
+        if not legal_context.articles:
+            outcome = "error"
+            return _error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "note_quiz_corpus_unavailable",
+                "Không tải được toàn văn các Điều luật trong ghi chú. Bạn vui lòng thử lại sau.",
+            )
+        with stage("quiz_generation"):
+            generated = await generate_note_quiz(
+                note_text=combined,
+                legal_context=legal_context,
+                settings=settings,
+            )
+
+        def _persist() -> dict[str, Any]:
+            saved_row = insert_quiz(
+                supabase_client,
+                user_id=user_id,
+                note_id=note_id,
+                note_title_snapshot=note_row.get("title"),
+                cited_articles=generated.cited_articles,
+                questions=generated.questions,
+            )
+            try:
+                log_quiz_created(supabase_client, user_id)
+            except Exception:
+                try:
+                    delete_quiz(supabase_client, user_id, note_id, uuid.UUID(str(saved_row["id"])))
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            return saved_row
+
+        stored_row = await asyncio.to_thread(_persist)
+        return _quiz_detail_out(stored_row)
+    except NoteQuizGenerationFailed as error:
+        outcome, failure = "error", error
+        return _error(
+            status.HTTP_502_BAD_GATEWAY,
+            "note_quiz_generation_failed",
+            "Chưa tạo được bộ câu hỏi đạt chuẩn kiểm tra điều luật. Bạn vui lòng thử lại.",
+        )
+    except NoteQuizSchemaUnavailable as error:
+        outcome, failure = "error", error
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception as error:  # noqa: BLE001
+        log_exception_without_message(logger, "Note quiz generation failed")
+        outcome, failure = "error", error
+        return _error(
+            status.HTTP_502_BAD_GATEWAY,
+            "note_quiz_generation_failed",
+            "Đã có lỗi xảy ra khi tạo bộ câu hỏi trắc nghiệm. Bạn vui lòng thử lại.",
+        )
+    finally:
+        record_usage_event(supabase_client, current_telemetry(), outcome)
+        finish_request(outcome, failure)
+
+
+@router.get("/{note_id}/quizzes/{quiz_id}", response_model=NoteQuizDetailResponse)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def get_note_quiz_route(
+    note_id: uuid.UUID,
+    quiz_id: uuid.UUID,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteQuizDetailResponse | JSONResponse:
+    _require_note_quiz_enabled(current_user, settings)
+    try:
+        row = await asyncio.to_thread(get_quiz, request.app.state.supabase_client, current_user.user_id, note_id, quiz_id)
+    except NoteQuizSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
+    return _quiz_detail_out(row)
+
+
+@router.post("/{note_id}/quizzes/{quiz_id}/submit", response_model=NoteQuizSubmitResponse)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def submit_note_quiz_route(
+    note_id: uuid.UUID,
+    quiz_id: uuid.UUID,
+    body: NoteQuizSubmitRequest,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteQuizSubmitResponse | JSONResponse:
+    _require_note_quiz_enabled(current_user, settings)
+    supabase_client = request.app.state.supabase_client
+    try:
+        row = await asyncio.to_thread(get_quiz, supabase_client, current_user.user_id, note_id, quiz_id)
+    except NoteQuizSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
+
+    try:
+        score, total, results, stored_answers = grade_note_quiz(
+            row.get("questions") or [],
+            [a.model_dump() for a in body.answers],
+        )
+    except ValueError:
+        return _error(
+            status.HTTP_400_BAD_REQUEST,
+            "note_quiz_invalid_answer",
+            "Danh sách câu trả lời không khớp với các câu hỏi của bộ đề này.",
+        )
+
+    saved = await asyncio.to_thread(
+        save_quiz_submission,
+        supabase_client,
+        user_id=current_user.user_id,
+        note_id=note_id,
+        quiz_id=quiz_id,
+        score=score,
+        total=total,
+        answers=stored_answers,
+    )
+    return NoteQuizSubmitResponse(
+        quiz_id=str(quiz_id),
+        note_id=str(note_id),
+        score=score,
+        total=total,
+        results=[NoteQuizResultOut(**r) for r in results],
+        saved=saved,
+    )
+
+
+@router.delete("/{note_id}/quizzes/{quiz_id}", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def delete_note_quiz_route(
+    note_id: uuid.UUID,
+    quiz_id: uuid.UUID,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    _require_note_quiz_enabled(current_user, settings)
+    try:
+        deleted = await asyncio.to_thread(
+            delete_quiz, request.app.state.supabase_client, current_user.user_id, note_id, quiz_id
+        )
+    except NoteQuizSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_quiz_unavailable", NOTE_QUIZ_UNAVAILABLE_TEXT)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/ask")

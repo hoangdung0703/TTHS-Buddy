@@ -19,7 +19,11 @@ Tiêu đề tự động: làm ở frontend, backend không đổi gì về `tit
 | 422 | `validation_error` | body/query sai dạng (thông điệp cố định, không lặp lại nội dung gửi lên) |
 | 422 | `invalid_chapter` | `chapter` không có trong danh mục chương (mục 1) |
 | 422 | `note_too_long` | hỏi AI cả ghi chú dài quá `limits.note_ask_max_chars` (mục 6) |
-| 429 | `rate_limit_exceeded` | 60/phút cho route thường, 10/phút cho `POST /api/notes/ask` (như cũ) |
+| 422 | `note_no_articles` | tạo trắc nghiệm từ ghi chú nhưng ghi chú chưa nêu Điều BLTTHS/BLHS nào có trong corpus (mục 10) |
+| 429 | `rate_limit_exceeded` | 60/phút cho route thường, 10/phút cho `POST /api/notes/ask` và `POST /api/notes/{note_id}/quizzes` |
+| 429 | `note_quiz_daily_limit` / `note_quiz_global_daily_limit` | vượt hạn mức tạo trắc nghiệm từ ghi chú trong ngày (mục 10) |
+| 502 | `note_quiz_generation_failed` | sau tối đa 1 lần sinh lại vẫn còn dưới 3 câu đạt guard (mục 10) |
+| 503 | `note_quiz_unavailable` / `note_quiz_corpus_unavailable` | chưa chạy migration 0017 hoặc Qdrant không đọc được (mục 10) |
 | 503 / 500 | `data_unavailable` / `data_read_failed` | Supabase lỗi |
 
 **Khi migration 0015 chưa chạy** (`features.note_fields` / `features.ai_history` = `false` ở mục 1): mọi route vẫn chạy. `chapter`, `cited_articles`, `suggested_chapter` trả `null`; lưu `chapter` không báo lỗi nhưng không được giữ; tìm `q` vẫn đúng (lọc trong backend); lọc `chapter=<số>` trả rỗng; lịch sử hỏi AI không được lưu, `GET` lịch sử trả `available: false`. Sau khi chạy migration, backend tự nhận, không cần khởi động lại.
@@ -38,7 +42,7 @@ Danh mục chương BLTTHS (lấy từ corpus, không viết tay), cờ tính n�
     { "number": "VII", "title": "BIỆN PHÁP NGĂN CHẶN, BIỆN PHÁP CƯỠNG CHẾ",
       "dieu_from": "109", "dieu_to": "130", "dieu_count": 22 }
   ],
-  "features": { "chapters": true, "note_fields": true, "ai_history": true },
+  "features": { "chapters": true, "note_fields": true, "ai_history": true, "note_quiz": false },
   "limits": { "content_max_chars": 20000, "passage_max_chars": 3000,
               "note_ask_max_chars": 3000, "list_page_max": 100 }
 }
@@ -191,4 +195,112 @@ Ví dụ hỏi cả ghi chú (không cần bôi đen):
 
 ## 9. Thay đổi cơ sở dữ liệu
 
-`backend/migrations/0015_user_notes_v2.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.chapter`, `search_text`, `cited_articles`, hai chỉ mục; bảng `user_note_ai_history` (RLS bật, không policy). Ghi chú lưu trước migration được backend tự bù `search_text` và `cited_articles` ở lần đọc danh sách đầu tiên (không đổi `updated_at`).
+- `backend/migrations/0015_user_notes_v2.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.chapter`, `search_text`, `cited_articles`, hai chỉ mục; bảng `user_note_ai_history` (RLS bật, không policy). Ghi chú lưu trước migration được backend tự bù `search_text` và `cited_articles` ở lần đọc danh sách đầu tiên (không đổi `updated_at`).
+- `backend/migrations/0017_note_quizzes.sql` (người dùng tự chạy trong Supabase SQL Editor): tạo `public.user_note_quizzes` (`ON DELETE CASCADE` theo `user_notes(id)`) và `public.user_note_quiz_usage_log` (không khóa ngoại cascade để xóa ghi chú không reset hạn mức ngày), cả hai bật RLS không policy. Tách biệt hoàn toàn với `quiz_attempts` và `ingestion/question_bank.json`.
+
+## 10. Trắc nghiệm ôn tập từ ghi chú (B8-1)
+
+Bật theo cờ môi trường `NOTE_QUIZ_ENABLED=true` (mặc định `false`), tùy chọn giới hạn thử nghiệm qua `NOTE_QUIZ_ALLOWED_EMAILS`, và hạn mức `NOTE_QUIZ_DAILY_USER_LIMIT` (mặc định `5`/người/ngày giờ Việt Nam) + `NOTE_QUIZ_GLOBAL_DAILY_LIMIT` (mặc định `100`/ngày).
+
+- `GET /api/notes/config` trả `features.note_quiz: true` chỉ khi cờ đang bật cho người gọi **và** migration `0017` đã có sẵn bảng.
+- Khi cờ tắt hoặc email không nằm trong `NOTE_QUIZ_ALLOWED_EMAILS`: mọi route dưới đây trả `404` (`{"detail": "Not Found"}`).
+- Khi chưa áp migration `0017`: mọi endpoint hiện có của Vở ghi chạy bình thường 100%; mọi route dưới đây trả `503` (`note_quiz_unavailable`).
+
+### `GET /api/notes/quizzes?limit=50`
+Danh sách tất cả bộ đề ôn tập đã tạo từ Vở ghi của người gọi (mới nhất trước), dùng cho trang `/quiz` hoặc tổng hợp trên `/notes`.
+
+```json
+{
+  "quizzes": [
+    {
+      "id": "b7c1…",
+      "note_id": "6f1c…",
+      "note_title": "Biện pháp ngăn chặn",
+      "question_count": 5,
+      "cited_articles": [
+        { "document": "BLTTHS", "law_version": "…", "dieu_number": "118",
+          "dieu_title": "Thời hạn tạm giữ", "chapter": "VII" }
+      ],
+      "last_score": 4,
+      "last_total": 5,
+      "last_submitted_at": "2026-12-22T10:30:00+00:00",
+      "created_at": "2026-12-22T10:20:00+00:00"
+    }
+  ]
+}
+```
+
+### `POST /api/notes/{note_id}/quizzes`
+Sinh bộ câu hỏi trắc nghiệm 4 lựa chọn từ các Điều BLTTHS/BLHS được nhắc trong ghi chú (tối đa 8 Điều ưu tiên theo tần suất xuất hiện, trần ngữ cảnh 12.000 ký tự, chỉ dựa trên văn bản luật, qua guard MCQ + `evidence_quote` + Rule 9 theo cặp, sinh lại tối đa 1 lần, fail-closed `502 note_quiz_generation_failed` nếu còn < 3 câu đạt). Tần suất `10/phút`.
+
+Trả `201 Created` với `NoteQuizDetailResponse` (đáp án `mcq_correct`, `explanation`, `evidence_quote` **bị ẩn** trước khi nộp bài):
+
+```json
+{
+  "id": "b7c1…",
+  "note_id": "6f1c…",
+  "note_title": "Biện pháp ngăn chặn",
+  "question_count": 5,
+  "cited_articles": [ /* CitedArticle[] */ ],
+  "questions": [
+    {
+      "question_id": "nq-1",
+      "question_text": "Theo Điều 118 Bộ luật Tố tụng hình sự, thời hạn tạm giữ ban đầu không quá bao nhiêu ngày?",
+      "mcq_options": ["02 ngày", "03 ngày", "05 ngày", "07 ngày"],
+      "source_document": "BLTTHS",
+      "dieu_number": "118"
+    }
+  ],
+  "last_score": null,
+  "last_total": null,
+  "last_submitted_at": null,
+  "created_at": "2026-12-22T10:20:00+00:00"
+}
+```
+
+- Ghi chú không nhắc Điều hợp lệ nào → `422 note_no_articles`.
+- Vượt hạn mức ngày → `429 note_quiz_daily_limit` hoặc `429 note_quiz_global_daily_limit`.
+- Token mọi lần gọi (kể cả retry/fail) được ghi vào telemetry (`source="notes"`, `path="notes_quiz"`) và `llm_usage_events`.
+
+### `GET /api/notes/{note_id}/quizzes?limit=50`
+Danh sách bộ đề đã tạo của riêng ghi chú `note_id` (`NoteQuizListResponse`). `404` nếu ghi chú không thuộc người gọi.
+
+### `GET /api/notes/{note_id}/quizzes/{quiz_id}`
+Lấy lại một bộ đề để làm hoặc làm lại (`NoteQuizDetailResponse`, luôn ẩn đáp án & giải thích). `404` nếu không tồn tại hoặc không thuộc người gọi.
+
+### `POST /api/notes/{note_id}/quizzes/{quiz_id}/submit`
+Chấm điểm phía server và lưu `last_score`, `last_total`, `last_answers`, `last_submitted_at`.
+
+```json
+// request
+{
+  "answers": [
+    { "question_id": "nq-1", "selected_option": "03 ngày" }
+  ]
+}
+// response
+{
+  "quiz_id": "b7c1…",
+  "note_id": "6f1c…",
+  "score": 4,
+  "total": 5,
+  "saved": true,
+  "results": [
+    {
+      "question_id": "nq-1",
+      "is_correct": true,
+      "mcq_correct": "03 ngày",
+      "source_document": "BLTTHS",
+      "dieu_number": "118",
+      "evidence_quote": "Thời hạn tạm giữ không quá 03 ngày kể từ khi Cơ quan điều tra",
+      "explanation": "Theo khoản 1 Điều 118 Bộ luật Tố tụng hình sự, thời hạn tạm giữ không quá 03 ngày."
+    }
+  ]
+}
+```
+
+- `question_id` không thuộc bộ đề hoặc trùng lặp → `400 note_quiz_invalid_answer`.
+- Nếu lưu kết quả vào DB thất bại sau khi đã chấm: vẫn trả điểm thật với `saved: false`.
+
+### `DELETE /api/notes/{note_id}/quizzes/{quiz_id}`
+`204 No Content`. `404` nếu không tồn tại hoặc không thuộc người gọi. Xóa bộ đề không hoàn lại hạn mức ngày trong `user_note_quiz_usage_log`.

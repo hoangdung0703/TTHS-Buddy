@@ -63,6 +63,7 @@ class NotesFeatures(BaseModel):
     chapters: bool               # chương list loaded from the corpus
     note_fields: bool            # migration 0015 columns exist (chapter, search, cited_articles)
     ai_history: bool             # migration 0015 history table exists
+    note_quiz: bool = False      # B8-1: feature flag enabled for this user and migration 0017 ready
 
 
 class NotesLimits(BaseModel):
@@ -135,3 +136,71 @@ class NotesAskRequest(BaseModel):
         if self.scope == "note" and (self.note_id is None or self.passage is not None):
             raise ValueError("scope 'note' takes note_id and no passage")
         return self
+
+
+# --- B8-1: Quizzes generated from a student's study note -----------------------------------------
+
+class NoteQuizQuestionOut(BaseModel):
+    """Client-safe view of one generated question: omits mcq_correct, explanation, evidence_quote."""
+    question_id: str
+    question_text: str
+    mcq_options: list[str]
+    source_document: Literal["BLTTHS", "BLHS"]
+    dieu_number: str
+
+
+class NoteQuizSummaryOut(BaseModel):
+    id: str
+    note_id: str
+    note_title: str | None
+    question_count: int
+    cited_articles: list[CitedArticle]
+    last_score: int | None
+    last_total: int | None
+    last_submitted_at: str | None
+    created_at: str
+
+
+class NoteQuizListResponse(BaseModel):
+    quizzes: list[NoteQuizSummaryOut]
+
+
+class NoteQuizDetailResponse(BaseModel):
+    id: str
+    note_id: str
+    note_title: str | None
+    question_count: int
+    cited_articles: list[CitedArticle]
+    questions: list[NoteQuizQuestionOut]
+    last_score: int | None
+    last_total: int | None
+    last_submitted_at: str | None
+    created_at: str
+
+
+class NoteQuizAnswerIn(BaseModel):
+    question_id: str = Field(min_length=1, max_length=64)
+    selected_option: str = Field(min_length=1, max_length=2000)
+
+
+class NoteQuizSubmitRequest(BaseModel):
+    answers: list[NoteQuizAnswerIn] = Field(min_length=1, max_length=20)
+
+
+class NoteQuizResultOut(BaseModel):
+    question_id: str
+    is_correct: bool
+    mcq_correct: str
+    source_document: Literal["BLTTHS", "BLHS"]
+    dieu_number: str
+    evidence_quote: str
+    explanation: str
+
+
+class NoteQuizSubmitResponse(BaseModel):
+    quiz_id: str
+    note_id: str
+    score: int
+    total: int
+    results: list[NoteQuizResultOut]
+    saved: bool = True
