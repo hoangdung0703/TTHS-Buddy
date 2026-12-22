@@ -21,8 +21,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.core.logging import get_logger
 from app.prompts.trial_prompts import RECORD_SUMMARY_SYSTEM_PROMPT
-from app.services.trial_case_validator import MONEY_PATTERN, parse_money
 from app.services.trial_config import BLHS_DOCUMENT, BLTTHS_DOCUMENT, LAW_SHORT_NAMES
+from app.services.trial_money import MoneyMention, money_mentions, money_values
 from app.services.trial_names import NAME_LIKE_PATTERN, placeholders_in
 from app.services.trial_rule9 import check_citations, extract_citations
 from app.services.trial_state_machine import ROLE_LABELS
@@ -79,6 +79,25 @@ def _numbers(text: str) -> set[str]:
     return {re.sub(r"[.,]", "", m) for m in _NUMBER.findall(_PLACEHOLDER.sub(" ", text))}
 
 
+def _strip_matched_money(text: str, mentions: list[MoneyMention], known_amounts: set[int]) -> str:
+    """Blanks out money spans whose parsed value matches a known amount so unit forms ("15 triệu
+    đồng") derived from digit forms ("15.000.000 đồng") do not trip the raw-number check, while
+    unmatched money amounts and non-money numbers remain checked."""
+    matched = [m for m in mentions if m.value in known_amounts]
+    if not matched:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for m in matched:
+        if m.start < cursor:
+            continue
+        parts.append(text[cursor:m.start])
+        parts.append(" ")
+        cursor = m.end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def _reference(ctx: TrialContext, all_sources: str) -> str:
     """Everything a summary may draw on: the hearing and the case file."""
     return all_sources + "\n" + ctx.case.draft.model_dump_json()
@@ -111,11 +130,12 @@ def check_summary(ctx: TrialContext, text: str, source: str, all_sources: str) -
         return ["empty"]
     violations: list[str] = []
     reference = _reference(ctx, all_sources)
-    if _numbers(text) - _numbers(reference):
-        violations.append("unknown_number")
     amounts, _ = _known_numbers(ctx)
-    amounts |= {parse_money(m.group(1)) for m in MONEY_PATTERN.finditer(reference)}
-    if any(parse_money(m.group(1)) not in amounts for m in MONEY_PATTERN.finditer(text)):
+    amounts |= money_values(reference)
+    mentions = money_mentions(text)
+    if _numbers(_strip_matched_money(text, mentions, amounts)) - _numbers(reference):
+        violations.append("unknown_number")
+    if any(m.value not in amounts for m in mentions):
         violations.append("unknown_amount")
     violations += [f"citation:{v.label()}" for v in check_citations(text, ctx.pack, "lenient")]
     # Pair rule: every (law, Điều) in the summary was cited in the hearing or the case file.

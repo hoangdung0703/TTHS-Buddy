@@ -37,12 +37,11 @@ from app.services.trial_config import (
     procuracy_name,
 )
 from app.services.trial_legal_pack import LegalPack
+from app.services.trial_money import MONEY_PATTERN, money_mentions, parse_money  # noqa: F401 - re-exported
 from app.services.trial_names import COURT_ROLES, NAME_LIKE_PATTERN, placeholders_in
 from app.services.trial_rule9 import check_citations
 from app.services.trial_text_format import format_speech
 
-# "12.500.000 đồng", "12.500.000đ", "12.500.000 VNĐ"
-MONEY_PATTERN = re.compile(r"(\d{1,3}(?:\.\d{3})+|\d{4,})\s*(?:đồng|đ\b|vnđ|vnd)", re.IGNORECASE)
 PERCENT_PATTERN = re.compile(r"(\d{1,3})\s*%")
 # An age under 18 written out ("15 tuổi", "17 tuổi").
 MINOR_AGE_PATTERN = re.compile(r"(?<!\d)(?:[1-9]|1[0-7])\s*tuổi", re.IGNORECASE)
@@ -123,10 +122,6 @@ def normalise_draft_dict(data: dict) -> dict:
             if isinstance(item, dict):
                 item["fact_ids"] = remap_fact_ids(item.get("fact_ids") or [], fact_ids, by_evidence)
     return data
-
-
-def parse_money(raw: str) -> int:
-    return int(raw.replace(".", ""))
 
 
 def _people(draft: CaseDraft) -> list[PersonDraft]:
@@ -243,9 +238,9 @@ def _check_measure_evidence(draft: CaseDraft, crime: CrimeConfig, errors: list[s
 def _check_numbers_in_text(draft: CaseDraft, crime: CrimeConfig, errors: list[str]) -> None:
     amounts, percents = declared_amounts(draft, crime), declared_percents(draft, crime)
     for path, text in iter_texts(draft):
-        for match in MONEY_PATTERN.finditer(text):
-            if parse_money(match.group(1)) not in amounts:
-                errors.append(f"{path}: số tiền {match.group(1)} đồng không khớp giá trị nào đã khai "
+        for mention in money_mentions(text):
+            if mention.value not in amounts:
+                errors.append(f"{path}: số tiền {mention.written} không khớp giá trị nào đã khai "
                               f"trong evidence/measure_value/civil_claim")
         for match in PERCENT_PATTERN.finditer(text):
             if int(match.group(1)) not in percents:

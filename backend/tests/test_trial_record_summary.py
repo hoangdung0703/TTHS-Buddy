@@ -62,6 +62,25 @@ class GuardTests(unittest.TestCase):
                          {"unknown_number", "unknown_amount"})
         self.assertIn("unknown_number", self.check("Ngày 17/04/2031 {KSV} luận tội."))
 
+    def test_unit_money_matches_digit_source_without_unknown_number(self):
+        ctx = make_ctx([])
+        ctx.transcript.append(Utterance(
+            1, 4, "BI_CAO", False, "speech",
+            ("Tôi lấy tài sản trị giá 15.000.000 đồng, từng vay 1.500.000.000 đồng và đã trả 500.000 đồng. " * 3),
+            [], None,
+        ))
+        sources = section_sources(ctx)
+        all_src = "\n".join(sources.values())
+        ok_text = "{BI_CAO} khai lấy tài sản 15 triệu đồng, từng vay 1,5 tỷ đồng và trả 500 nghìn đồng."
+        self.assertEqual(check_summary(ctx, ok_text, sources["iv2"], all_src), [])
+        # Invented unit amount still triggers unknown_amount (and unknown_number).
+        bad_money = check_summary(ctx, "{BI_CAO} khai lấy tài sản 20 triệu đồng.", sources["iv2"], all_src)
+        self.assertIn("unknown_amount", bad_money)
+        self.assertIn("unknown_number", bad_money)
+        # Non-money invented number still triggers unknown_number even alongside valid unit money.
+        bad_days = check_summary(ctx, "{BI_CAO} khai lấy tài sản 15 triệu đồng trong 5 ngày.", sources["iv2"], all_src)
+        self.assertEqual(bad_days, ["unknown_number"])
+
     def test_unknown_article(self):
         self.assertIn("citation_not_in_source", self.check("{KSV} viện dẫn Điều 52 Bộ luật Hình sự."))
         labels = self.check("{KSV} viện dẫn Điều 999 Bộ luật Hình sự.")

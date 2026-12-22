@@ -7,6 +7,8 @@ import unittest
 
 from app.models.trial import ChairDecision
 from app.services.trial_chair_decision import check_decision
+from app.services.trial_record import _penalty, deliberation_appendix
+from app.services.trial_session_service import decision_form
 from app.services.trial_verdict_guard import check_verdict
 from tests.trial_fixtures import pack_for, valid_case_file, valid_draft_dict, valid_options
 
@@ -187,6 +189,35 @@ class DecisionCheckTests(unittest.TestCase):
         below = check_verdict(decision(khoan="1", penalty_months=1, applies_dieu_54=True).to_verdict(), file, pack)
         self.assertEqual({f.code for f in below.hard}, {"prison_general_range"})
         self.assertIn("prison_general_range", codes(decision(penalty_months=1, applies_dieu_54=True))[0])
+
+    def test_decision_form_additional_fine_by_crime(self):
+        expected = {
+            "171": {"khoan": "5", "min_vnd": 10_000_000, "max_vnd": 100_000_000},
+            "173": {"khoan": "5", "min_vnd": 5_000_000, "max_vnd": 50_000_000},
+            "174": {"khoan": "5", "min_vnd": 10_000_000, "max_vnd": 100_000_000},
+            "134": None,
+        }
+        for dieu, wanted in expected.items():
+            with self.subTest(dieu=dieu):
+                form = decision_form(case(crime=dieu), pack_for(f"blhs_{dieu}"))
+                self.assertEqual(form["additional_fine"], wanted)
+
+    def test_record_penalty_includes_additional_fine_without_duplicating_main_fine(self):
+        prison_with_extra = decision(penalty_type="tu", penalty_months=12, fine_vnd=10_000_000).to_verdict()
+        self.assertEqual(_penalty(prison_with_extra), "Tù 12 tháng. Phạt tiền bổ sung: 10.000.000 đồng.")
+        nc_with_extra = decision(penalty_type="cai_tao_khong_giam_giu", penalty_months=12, fine_vnd=5_000_000).to_verdict()
+        self.assertEqual(_penalty(nc_with_extra),
+                         "Cải tạo không giam giữ 12 tháng. Phạt tiền bổ sung: 5.000.000 đồng.")
+        main_fine = decision(penalty_type="phat_tien", penalty_months=None, fine_vnd=10_000_000,
+                             applies_dieu_54=True).to_verdict()
+        self.assertEqual(_penalty(main_fine), "Phạt tiền 10.000.000 đồng, áp dụng Điều 54 Bộ luật Hình sự.")
+        self.assertNotIn("Phạt tiền bổ sung", _penalty(main_fine))
+        acquittal = decision(guilty=False, penalty_type="khong", penalty_months=None, fine_vnd=None).to_verdict()
+        self.assertEqual(_penalty(acquittal), "Không áp dụng (bị cáo không phạm tội).")
+        # Deliberation appendix surfaces the additional fine in its Hình phạt field.
+        appendix = deliberation_appendix(case(), prison_with_extra, {"extras": decision().extras()})
+        penalty_field = next(f for f in appendix.fields if f.label.startswith("Hình phạt"))
+        self.assertIn("Phạt tiền bổ sung: 10.000.000 đồng", penalty_field.value)
 
 if __name__ == "__main__":
     unittest.main()

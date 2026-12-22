@@ -16,6 +16,7 @@ from app.models.trial_api import (
 )
 from app.services import trial_presiding
 from app.services.trial_chair_decision import CIRCUMSTANCE_KHOANS, check_decision, is_penalty_khoan
+from app.services.trial_sentencing_rules import additional_fine
 from app.services.trial_config import BLHS_DOCUMENT
 from app.services.trial_anonymise import anonymise_case_view
 from app.services.trial_clerk import attendance, clerk_prompt, report_prefill
@@ -230,9 +231,17 @@ def decision_form(case: CaseFile, pack: LegalPack) -> dict:
         found = pack.get(BLHS_DOCUMENT, dieu)
         return {k: sorted(found.khoans[k].diem) for k in CIRCUMSTANCE_KHOANS[dieu] if k in found.khoans} if found else {}
 
+    extra_fine = additional_fine(article) if article is not None else None
+    additional_fine_out = None if extra_fine is None else {
+        "khoan": extra_fine.khoan,
+        "min_vnd": extra_fine.range_vnd[0] if extra_fine.range_vnd else None,
+        "max_vnd": extra_fine.range_vnd[1] if extra_fine.range_vnd else None,
+    }
+
     return {
         "dieu": charge.dieu, "charged_khoan": charge.khoan, "charged_diem": list(charge.diem), "khoan": khoans,
         "diem": {k: sorted(article.khoans[k].diem) for k in khoans} if article else {}, "frames": frames,
+        "additional_fine": additional_fine_out,
         "mitigating_points": points("51"), "aggravating_points": points("52"),
         "penalty_types": ["tu", "cai_tao_khong_giam_giu", "phat_tien", "khong"],
         "facts": [f.id for f in case.draft.facts],

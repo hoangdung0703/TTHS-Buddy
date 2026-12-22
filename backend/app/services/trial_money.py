@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from app.services.trial_case_validator import MONEY_PATTERN, parse_money
+# Full digit forms: "12.500.000 đồng", "12.500.000đ", "12.500.000 VNĐ"
+MONEY_PATTERN = re.compile(r"(\d{1,3}(?:\.\d{3})+|\d{4,})\s*(?:đồng|đ\b|vnđ|vnd)", re.IGNORECASE)
+
+
+def parse_money(raw: str) -> int:
+    return int(raw.replace(".", ""))
+
 
 _UNITS: dict[str, int] = {"tỷ": 10**9, "tỉ": 10**9, "triệu": 10**6, "tr": 10**6, "nghìn": 10**3, "ngàn": 10**3}
 _NUMBER = r"\d+(?:[.,]\d+)?"

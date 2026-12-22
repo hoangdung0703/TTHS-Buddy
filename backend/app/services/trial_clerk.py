@@ -28,8 +28,9 @@ from datetime import datetime
 from typing import Any
 
 from app.models.trial import CaseFile
-from app.services.trial_case_validator import MONEY_PATTERN, PERCENT_PATTERN, parse_money
+from app.services.trial_case_validator import PERCENT_PATTERN
 from app.services.trial_config import LAW_SHORT_NAMES
+from app.services.trial_money import money_mentions, money_values
 from app.services.trial_names import NAME_LIKE_PATTERN, render
 from app.services.trial_record_summary import SECTION_STEPS
 from app.services.trial_rule9 import extract_citations
@@ -49,22 +50,26 @@ SECTION_TOPICS = {"iv2": "hỏi và trả lời", "iv3": "tranh luận"}
 AUTHOR_NOTE = "Do Thư ký (người học) ghi"
 
 # --- Note-taking prompts (Mục 11.3.6-7) -----------------------------------------------------------
-# One line per step telling the clerk what to write down. Static, 0 LLM calls. Drafted by the
-# developer from the steps' content and Mẫu 22-HS guidance (27)-(28); NOT yet reviewed by the legal
-# team (Mục 11.3.8), so `reviewed` is false.
-CLERK_PROMPTS_REVIEWED = False
+# One line per step telling the clerk what to write down. Static, 0 LLM calls. Verified against
+# BLTTHS 2015 (amended 2021) in ingestion/chunks.json and approved by the project owner.
+CLERK_PROMPTS_REVIEWED = True
 CLERK_PROMPTS: dict[int, str] = {
-    1: "Báo cáo Hội đồng xét xử danh sách người có mặt, người vắng mặt và lý do vắng mặt; xác nhận đã phổ biến "
-       "nội quy phiên tòa.",
-    2: "Ghi: việc kiểm tra căn cước bị cáo, việc giải thích quyền và nghĩa vụ, ý kiến về việc thay đổi người tiến "
-       "hành tố tụng, việc người làm chứng cam đoan.",
-    3: "Kiểm sát viên công bố cáo trạng: mục IV.1 do hệ thống chép nguyên văn. Ghi ý kiến bổ sung (nếu có).",
-    4: "Ghi cho mục IV.2: ai hỏi, hỏi ai, nội dung chính của câu hỏi và câu trả lời; điểm khác với lời khai ở "
-       "giai đoạn điều tra.",
-    5: "Ghi cho mục IV.2: câu hỏi chính của Kiểm sát viên và luật sư, câu trả lời của từng người.",
+    1: "Trước khi khai mạc, phổ biến nội quy phiên tòa và kiểm tra sự có mặt; khi bắt đầu, báo cáo Hội đồng xét xử "
+       "về sự có mặt, vắng mặt của những người được triệu tập và lý do vắng mặt.",
+    2: "Ghi: việc kiểm tra lý lịch, phổ biến quyền và nghĩa vụ của những người được triệu tập; ý kiến về đề nghị thay "
+       "đổi người tiến hành tố tụng, người giám định, người định giá tài sản, người phiên dịch, người dịch thuật; việc "
+       "người làm chứng cam đoan khai trung thực; và yêu cầu triệu tập thêm người làm chứng hoặc đưa thêm vật chứng, "
+       "tài liệu ra xem xét (nếu có).",
+    3: "Kiểm sát viên công bố bản cáo trạng và trình bày ý kiến bổ sung (nếu có): mục IV.1 do hệ thống tự chép nguyên "
+       "văn toàn bộ phần này, Thư ký chỉ cần theo dõi, không phải chép tay lại.",
+    4: "Ghi cho mục IV.2: ai hỏi, hỏi ai, nội dung chính của câu hỏi và câu trả lời; điểm khác hoặc mâu thuẫn với "
+       "lời khai ở giai đoạn điều tra, truy tố.",
+    5: "Ghi cho mục IV.2: câu hỏi chính của Kiểm sát viên và người bào chữa (luật sư), câu trả lời của từng người "
+       "được xét hỏi.",
     6: "Ghi cho mục IV.3: tội danh, điểm, khoản, Điều mà Kiểm sát viên đề nghị áp dụng; tình tiết tăng nặng, giảm "
        "nhẹ; mức hình phạt đề nghị; trách nhiệm dân sự, vật chứng.",
-    7: "Ghi cho mục IV.3: các luận điểm bào chữa chính và đề nghị của luật sư; ý kiến của bị hại (nếu có).",
+    7: "Ghi cho mục IV.3: các luận điểm bào chữa chính và đề nghị của bị cáo, người bào chữa (luật sư); ý kiến của "
+       "bị hại, đương sự hoặc người đại diện của họ (nếu có).",
     8: "Ghi cho mục IV.3: ai đối đáp, đáp lại ý kiến nào, lập luận chính.",
     9: "Lời nói sau cùng của bị cáo: mục IV.4 do hệ thống chép nguyên văn.",
     10: "Hội đồng xét xử vào phòng nghị án: không có lời nào cần ghi.",
@@ -227,10 +232,10 @@ def review_section(case: CaseFile, transcript: list[Utterance], key: str, text: 
         add("too_long", f"Mục {n} có {length} ký tự, dài hơn mức gợi ý {SECTION_MAX_CHARS} ký tự.")
 
     source = section_source(transcript, key)
-    spoken_amounts = {parse_money(m.group(1)) for m in MONEY_PATTERN.finditer(source)}
-    for match in MONEY_PATTERN.finditer(text):
-        if parse_money(match.group(1)) not in spoken_amounts:
-            add("unknown_amount", f"Mục {n} nêu {match.group(0)}; con số này không xuất hiện trong phần {topic}.")
+    spoken_amounts = money_values(source)
+    for mention in money_mentions(text):
+        if mention.value not in spoken_amounts:
+            add("unknown_amount", f"Mục {n} nêu {mention.written}; con số này không xuất hiện trong phần {topic}.")
     spoken_percents = {int(m.group(1)) for m in PERCENT_PATTERN.finditer(source)}
     for match in PERCENT_PATTERN.finditer(text):
         if int(match.group(1)) not in spoken_percents:

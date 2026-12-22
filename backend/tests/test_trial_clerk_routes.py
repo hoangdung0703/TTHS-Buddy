@@ -69,7 +69,7 @@ class ClerkRouteTests(unittest.TestCase):
         self.assertEqual(detail["utterances"], [])
         self.assertIn(detail["participants"]["BI_CAO"]["name"], state["clerk_report"]["prefill"])
         self.assertEqual(state["clerk_prompt"]["step"], 1)
-        self.assertFalse(state["clerk_prompt"]["reviewed"])
+        self.assertTrue(state["clerk_prompt"]["reviewed"])
         dumped = json.dumps(detail, ensure_ascii=False)
         for hidden in ("role_brief", "stance", "knowledge", "demeanor", "verdict", "user_work", "notes"):
             self.assertNotIn(f'"{hidden}"', dumped)

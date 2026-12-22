@@ -206,6 +206,8 @@ def _penalty(verdict: Verdict) -> str:
         text += ", áp dụng Điều 54 Bộ luật Hình sự"
     if verdict.suspended:
         text += f", cho hưởng án treo, thời gian thử thách {verdict.probation_months} tháng"
+    if verdict.penalty_type != "phat_tien" and verdict.fine_vnd is not None:
+        text += f". Phạt tiền bổ sung: {_money(verdict.fine_vnd)}"
     return text + "."
 
 

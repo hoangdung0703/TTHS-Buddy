@@ -636,10 +636,10 @@ Người dùng là Thư ký phiên tòa (THIET-KE 11.3). AI đóng mọi vai cò
 **Câu nhắc ghi chép.** Ở mọi bước, `state.clerk_prompt` cho biết Thư ký nên ghi gì (văn bản tĩnh, không do AI sinh):
 
 ```json
-"clerk_prompt": { "step": 4, "text": "Ghi cho mục IV.2: ai hỏi, hỏi ai, nội dung chính của câu hỏi và câu trả lời; ...", "reviewed": false }
+"clerk_prompt": { "step": 4, "text": "Ghi cho mục IV.2: ai hỏi, hỏi ai, nội dung chính của câu hỏi và câu trả lời; ...", "reviewed": true }
 ```
 
-Frontend hiện câu nhắc ghi chép với nhãn trung tính "Gợi ý ghi chép", **không** hiện nhãn chờ duyệt. Trường `reviewed` vẫn được trả về (`false` = chưa được nhóm luật duyệt). Vai `thu_ky` có `procedure_note = null`.
+Frontend hiện câu nhắc ghi chép với nhãn trung tính "Gợi ý ghi chép", **không** hiện nhãn chờ duyệt. Trường `reviewed` hiện là `true` (11 câu nhắc đã được đối chiếu với BLTTHS trong corpus và chủ dự án duyệt). Vai `thu_ky` có `procedure_note = null`.
 
 **Ghi chép** trong phiên: route 3.8. **Sau tuyên án**: phiên `completed` như mọi vai, nhưng **không** có lời gọi tóm tắt biên bản (không có `status` "Đang lập biên bản..."). Màn biên bản mở ở chế độ soạn: `GET /record` (3.7) trả bản nháp, người dùng viết IV.2 và IV.3 (3.9), xem `notices`, rồi chốt (3.10).
 
@@ -864,6 +864,7 @@ Một mục chưa làm được (ví dụ bước 2, trước khi khai mạc):
     "diem": { "1": ["a", "b", "..."], "2": ["a", "b", "..."] },
     "frames": { "1": { "prison_min_months": 6, "prison_max_months": 36, "non_custodial_max_months": 36, "fine_as_main": false },
                 "2": { "prison_min_months": 24, "prison_max_months": 84, "non_custodial_max_months": null, "fine_as_main": false } },
+    "additional_fine": { "khoan": "5", "min_vnd": 5000000, "max_vnd": 50000000 },
     "mitigating_points": { "1": ["a", "b", "..."], "2": [] },
     "aggravating_points": { "1": ["a", "b", "..."] },
     "penalty_types": ["tu", "cai_tao_khong_giam_giu", "phat_tien", "khong"],
@@ -880,10 +881,11 @@ Một mục chưa làm được (ví dụ bước 2, trước khi khai mạc):
 | `khoan` | Chỉ các khoản có khung hình phạt chính (không có khoản "còn có thể bị phạt tiền"). Khoản đã truy tố (`charged_khoan`) chọn sẵn |
 | `diem` | Điểm định khung theo khoản (`diem`); `charged_diem` chọn sẵn |
 | `frames` | Khung theo tháng, dựng từ văn bản khoản; `null` = hệ thống không tách được khung (vẫn chọn được, sẽ có cảnh báo `penalty_unchecked`). Hiện cạnh ô số tháng |
+| `additional_fine` | `{ "khoan": "5", "min_vnd": 5000000, "max_vnd": 50000000 }` (hoặc `min_vnd`/`max_vnd` là `null` nếu không tách được khung) khi Điều tội danh có quy định phạt tiền bổ sung (BLHS 171, 174: 10–100 triệu đồng; BLHS 173: 5–50 triệu đồng); `null` khi Điều không quy định (BLHS 134). Frontend dựa vào trường này để hiện ô phạt tiền bổ sung tùy chọn (gửi vào trường `fine_vnd` khi `guilty = true` và `penalty_type` không phải `phat_tien`/`khong`) |
 | `mitigating_points` / `aggravating_points` | Điểm của Điều 51 khoản 1 (và khoản 2: tình tiết khác, không có điểm, gửi `"diem": ""`) / Điều 52 khoản 1. Mỗi tình tiết bắt buộc chọn ≥1 sự việc trong `facts` (mô tả lấy từ `case_file.facts`) |
 | `exhibits` | Mỗi id phải có một cách xử lý (`dispositions`): trả lại · tịch thu nộp ngân sách · tịch thu tiêu hủy · lưu hồ sơ. Mô tả lấy từ `case_file.evidence` |
 | Án phí | Hai ô chọn "bị cáo chịu án phí hình sự sơ thẩm" / "… dân sự sơ thẩm". **Không có số tiền**: mức án phí không có trong corpus, lời tuyên ghi "theo quy định của pháp luật" |
-| `penalty_types` | `phat_tien` chỉ hợp lệ khi khung có phạt tiền là hình phạt chính (không khoản nào của 4 tội hiện có) hoặc qua khoản 3 Điều 54; `khong` chỉ khi không có tội. `fine_vnd` chỉ gửi khi `phat_tien` (backend từ 18/11/2026 chấp nhận `fine_vnd` kèm hình phạt chính khác là phạt tiền bổ sung theo khoản 5 Điều 171, 173, 174; form chưa có ô này, làm sau) |
+| `penalty_types` | `phat_tien` chỉ hợp lệ khi khung có phạt tiền là hình phạt chính (không khoản nào của 4 tội hiện có) hoặc qua khoản 3 Điều 54; `khong` chỉ khi không có tội. `fine_vnd` dùng cho phạt tiền chính (khi `penalty_type = "phat_tien"`) hoặc phạt tiền bổ sung (khi `penalty_type` khác `phat_tien`/`khong` và `additional_fine != null`, theo khoản 5 Điều 171, 173, 174 BLHS); Phụ lục Biên bản nghị án cũng in thêm `"Phạt tiền bổ sung: ..."` khi có |
 
 **Kiểm tra form** (`check.errors` chặn chốt; `check.warnings` chỉ là lưu ý, vẫn chốt được; mọi mục có `field` để hiện cạnh trường và `basis` để hiện căn cứ). Đây là phản hồi, không chấm điểm:
 

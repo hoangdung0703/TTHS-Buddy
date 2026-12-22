@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import unittest
 
-from app.services.trial_money import money_mentions, money_values, word_amounts
+from app.models.trial import CaseDraft
+from app.services import trial_case_validator
+from app.services.trial_case_validator import _check_numbers_in_text
+from app.services.trial_config import get_crime
+from app.services.trial_money import MONEY_PATTERN, money_mentions, money_values, parse_money, word_amounts
 from app.services.trial_turn_service import _check_utterance, context_pack
 from tests.test_trial_defendant import at
 from tests.test_trial_observer import _ctx
+from tests.trial_fixtures import valid_draft_dict
 
 
 class ParseTests(unittest.TestCase):
@@ -78,6 +83,40 @@ class GuardTests(unittest.TestCase):
         violations, flags = self.check("BI_HAI", "Tôi mất mười lăm triệu đồng.")
         self.assertNotIn("unknown_amount", violations)
         self.assertIn("amount_in_words", flags)
+
+
+class CaseValidatorMoneySyncTests(unittest.TestCase):
+    def test_money_pattern_reexported_for_compatibility(self):
+        self.assertIs(trial_case_validator.MONEY_PATTERN, MONEY_PATTERN)
+        self.assertIs(trial_case_validator.parse_money, parse_money)
+
+    def test_case_validator_accepts_declared_unit_forms_and_rejects_invented_ones(self):
+        crime = get_crime("blhs_173")
+        raw = valid_draft_dict()
+        raw["measure_value"] = 15_000_000
+        raw["evidence"][1]["value_vnd"] = 15_000_000
+        raw["extra_amounts"] = [
+            {"label": "khoản phụ lớn", "amount_vnd": 1_500_000_000, "evidence_id": None},
+            {"label": "khoản phụ nhỏ", "amount_vnd": 500_000, "evidence_id": None},
+        ]
+        raw["incident_summary"] = (
+            "Ngày 10/01/2026, {BI_CAO} lấy tài sản trị giá 15 triệu đồng; trước đó có khoản 1,5 tỷ đồng "
+            "và chi phí 500 nghìn đồng."
+        )
+        raw["indictment_text"] = raw["indictment_text"].replace("12.500.000 đồng", "15 triệu đồng")
+        for s in raw["pretrial_statements"]:
+            s["summary"] = s["summary"].replace("12.500.000 đồng", "15 triệu đồng")
+        draft = CaseDraft.model_validate(raw)
+        errors: list[str] = []
+        _check_numbers_in_text(draft, crime, errors)
+        self.assertEqual(errors, [])
+
+        raw["incident_summary"] += " Ngoài ra còn khoản 20 triệu đồng chưa khai báo."
+        bad_draft = CaseDraft.model_validate(raw)
+        bad_errors: list[str] = []
+        _check_numbers_in_text(bad_draft, crime, bad_errors)
+        self.assertEqual(len(bad_errors), 1)
+        self.assertIn("20 triệu đồng", bad_errors[0])
 
 
 if __name__ == "__main__":

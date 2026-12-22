@@ -160,7 +160,7 @@ class ClerkStateOutTests(unittest.TestCase):
         case = valid_case_file()
         state = new_session("thu_ky", SHAPE)
         out = state_out(SID, state, case=case)
-        self.assertEqual(out.clerk_prompt.model_dump(), {"step": 1, "text": CLERK_PROMPTS[1], "reviewed": False})
+        self.assertEqual(out.clerk_prompt.model_dump(), {"step": 1, "text": CLERK_PROMPTS[1], "reviewed": True})
         self.assertIsNone(out.procedure_note)
         self.assertIn(case.participants["BI_CAO"].name, out.clerk_report.prefill)
         self.assertNotIn("{", out.clerk_report.prefill)
@@ -173,6 +173,20 @@ class ClerkStateOutTests(unittest.TestCase):
             other = state_out(SID, new_session(role, SHAPE), case=case)
             self.assertIsNone(other.clerk_prompt)
             self.assertIsNone(other.clerk_report)
+
+    def test_clerk_prompts_reviewed_and_aligned_with_bltths_terminology(self):
+        self.assertTrue(trial_clerk.CLERK_PROMPTS_REVIEWED)
+        self.assertEqual(set(CLERK_PROMPTS), set(range(1, 12)))
+        self.assertNotIn("xác nhận đã phổ biến", CLERK_PROMPTS[1])
+        self.assertIn("nội quy phiên tòa", CLERK_PROMPTS[1])
+        self.assertIn("kiểm tra lý lịch, phổ biến quyền và nghĩa vụ", CLERK_PROMPTS[2])
+        self.assertIn("người giám định", CLERK_PROMPTS[2])
+        self.assertIn("vật chứng, tài liệu", CLERK_PROMPTS[2])
+        self.assertIn("không phải chép tay lại", CLERK_PROMPTS[3])
+        self.assertIn("giai đoạn điều tra, truy tố", CLERK_PROMPTS[4])
+        self.assertIn("người bào chữa", CLERK_PROMPTS[5])
+        self.assertIn("bị cáo, người bào chữa", CLERK_PROMPTS[7])
+        self.assertIn("bị hại, đương sự", CLERK_PROMPTS[7])
 
 
 def _transcript() -> list[Utterance]:
@@ -218,6 +232,25 @@ class ClerkReviewTests(unittest.TestCase):
     def test_messages_name_the_section_and_value(self):
         notice = review_section(self.case, _transcript(), "iv2", IV2_OK + " Thiệt hại 5.000.000 đồng.")[0]
         self.assertEqual(notice.message, "Mục 2 nêu 5.000.000 đồng; con số này không xuất hiện trong phần hỏi và trả lời.")
+
+    def test_unit_money_forms_are_matched_and_checked(self):
+        # 12,5 triệu đồng matches 12.500.000 đồng and 2 triệu đồng matches 2.000.000 đồng in _transcript().
+        unit_ok = IV2_OK.replace("12.500.000 đồng", "12,5 triệu đồng").replace("2.000.000 đồng", "2 triệu đồng")
+        self.assertEqual(self.codes("iv2", unit_ok), [])
+        # Invented unit forms are flagged.
+        for invented in ("15 triệu đồng", "1,5 tỷ đồng", "500 nghìn đồng"):
+            with self.subTest(invented):
+                notices = review_section(self.case, _transcript(), "iv2", f"{IV2_OK} Bị cáo nêu thêm {invented}.")
+                self.assertEqual([n.code for n in notices], ["unknown_amount"])
+                self.assertIn(invented, notices[0].message)
+        # Source written in unit form matches digit form in clerk draft.
+        transcript = [
+            Utterance(1, 4, "CHU_TOA", False, "speech", "{BI_CAO} khai tài sản trị giá 15 triệu đồng và bồi thường 500 nghìn đồng."),
+        ]
+        draft = ("Chủ tọa hỏi bị cáo Trần Minh Tâm về giá trị tài sản và việc khắc phục hậu quả; "
+                 "bị cáo khai tài sản trị giá 15.000.000 đồng và đã bồi thường 500.000 đồng cho bị hại "
+                 "trong quá trình giải quyết vụ án tại cơ quan điều tra.")
+        self.assertEqual(review_section(self.case, transcript, "iv2", draft), [])
 
     def test_markdown_is_cleaned_words_kept(self):
         text = "## Tóm tắt\r\n**Bị cáo** khai `nhận`.\n\n\n\n* ý một\n+ ý hai   \n\x07"
