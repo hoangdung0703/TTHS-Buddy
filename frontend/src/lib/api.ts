@@ -31,8 +31,13 @@ import type {
   NoteAiHistory,
   NoteAnalysis,
   NoteListResponse,
+  NoteQuizDetail,
+  NoteQuizListResponse,
+  NoteQuizSubmitResponse,
+  NoteQuizSummary,
   NotesConfig,
   NoteUpsertRequest,
+  QuizAnswer,
   QuizGenerateResponse,
   QuizQuestion,
   QuizSetSummary,
@@ -52,6 +57,7 @@ import type {
   WeakTopic
 } from "@/lib/types";
 import { ApiError } from "@/lib/apiError";
+import { isNoteQuizEnabled } from "@/lib/noteQuiz";
 import { createTrialFeatureCache, type TrialFeatureStatus, type TrialFeatureUser } from "@/lib/trialFeatureCache";
 import { parseTrialErrorBody, type ParsedTrialError } from "@/lib/trialRules";
 import { getSupabaseClient } from "@/lib/supabaseClient";
@@ -409,9 +415,67 @@ export async function getNote(noteId: string): Promise<Note> {
 }
 
 // Chương list, feature flags and limits. Rejects on a pre-v2 backend (no such route); the page then
-// falls back to the v1 behaviour.
+// falls back to the v1 behaviour. Also feeds the per-user note_quiz feature cache so navigating
+// between /notes and /quiz does not re-probe unnecessarily.
 export async function getNotesConfig(): Promise<NotesConfig> {
-  return apiFetch<NotesConfig>("/api/notes/config");
+  listenToAuthChanges();
+  const user = await currentTrialUser();
+  try {
+    const config = await apiFetch<NotesConfig>("/api/notes/config");
+    noteQuizFeature.remember(isNoteQuizEnabled(config) ? "enabled" : "disabled", user?.id ?? null);
+    return config;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
+      noteQuizFeature.remember("disabled", user?.id ?? null);
+    }
+    throw error;
+  }
+}
+
+// B8-1: Practice quizzes generated from study notes (docs/vo-ghi/API-CONTRACT.md 10).
+export async function getAllNoteQuizzes(limit = 50): Promise<NoteQuizSummary[]> {
+  const { quizzes } = await apiFetch<NoteQuizListResponse>(`/api/notes/quizzes?limit=${encodeURIComponent(String(limit))}`);
+  return quizzes;
+}
+
+export async function getNoteQuizzes(noteId: string, limit = 50): Promise<NoteQuizSummary[]> {
+  const { quizzes } = await apiFetch<NoteQuizListResponse>(
+    `/api/notes/${encodeURIComponent(noteId)}/quizzes?limit=${encodeURIComponent(String(limit))}`
+  );
+  return quizzes;
+}
+
+export async function createNoteQuiz(noteId: string): Promise<NoteQuizDetail> {
+  return apiFetch<NoteQuizDetail>(`/api/notes/${encodeURIComponent(noteId)}/quizzes`, {
+    method: "POST"
+  });
+}
+
+export async function getNoteQuiz(noteId: string, quizId: string): Promise<NoteQuizDetail> {
+  return apiFetch<NoteQuizDetail>(
+    `/api/notes/${encodeURIComponent(noteId)}/quizzes/${encodeURIComponent(quizId)}`
+  );
+}
+
+export async function submitNoteQuiz(
+  noteId: string,
+  quizId: string,
+  answers: QuizAnswer[]
+): Promise<NoteQuizSubmitResponse> {
+  return apiFetch<NoteQuizSubmitResponse>(
+    `/api/notes/${encodeURIComponent(noteId)}/quizzes/${encodeURIComponent(quizId)}/submit`,
+    {
+      method: "POST",
+      body: JSON.stringify({ answers })
+    }
+  );
+}
+
+export async function deleteNoteQuiz(noteId: string, quizId: string): Promise<void> {
+  await apiFetch<void>(
+    `/api/notes/${encodeURIComponent(noteId)}/quizzes/${encodeURIComponent(quizId)}`,
+    { method: "DELETE" }
+  );
 }
 
 // cited_articles + suggested_chapter for unsaved editor text. Stores nothing, calls no LLM.
@@ -558,6 +622,9 @@ async function trialRequest(path: string, init: RequestInit = {}): Promise<Respo
 export type { TrialFeatureStatus };
 
 const trialFeature = createTrialFeatureCache({ currentUser: currentTrialUser, probe: headTrialFeature });
+// Per-user cache for features.note_quiz (docs/vo-ghi/API-CONTRACT.md 10), keyed by Supabase user_id
+// so switching accounts without reload never leaks another user's allowlist/flag state.
+const noteQuizFeature = createTrialFeatureCache({ currentUser: currentTrialUser, probe: probeNoteQuizConfig });
 let listeningToAuth = false;
 
 // Sign-in, sign-out and account switches happen without a page reload: drop the previous user's
@@ -569,6 +636,9 @@ function listenToAuthChanges(): void {
   listeningToAuth = true;
   getSupabaseClient().auth.onAuthStateChange((_event, session) => {
     const userId = session?.user.id ?? null;
+    if (userId !== noteQuizFeature.getUserId()) {
+      noteQuizFeature.setUser(userId);
+    }
     if (userId === trialFeature.getUserId()) {
       return;
     }
@@ -592,6 +662,35 @@ export function subscribeTrialFeature(listener: (status: TrialFeatureStatus) => 
 export function probeTrialFeature(): Promise<TrialFeatureStatus> {
   listenToAuthChanges();
   return trialFeature.probe();
+}
+
+export function getNoteQuizFeatureStatus(): TrialFeatureStatus {
+  return noteQuizFeature.getStatus();
+}
+
+export function subscribeNoteQuizFeature(listener: (status: TrialFeatureStatus) => void): () => void {
+  listenToAuthChanges();
+  return noteQuizFeature.subscribe(listener);
+}
+
+export function probeNoteQuizFeature(): Promise<TrialFeatureStatus> {
+  listenToAuthChanges();
+  return noteQuizFeature.probe();
+}
+
+async function probeNoteQuizConfig(token: string): Promise<TrialFeatureStatus> {
+  const response = await fetch(`${getApiBaseUrl()}/api/notes/config`, {
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
+  });
+  if (response.ok) {
+    const config = (await response.json()) as NotesConfig;
+    return isNoteQuizEnabled(config) ? "enabled" : "disabled";
+  }
+  // Pre-v2 backend without /api/notes/config: treat note_quiz as disabled for this user.
+  if (response.status === 404 || response.status === 405) {
+    return "disabled";
+  }
+  return "unknown";
 }
 
 async function headTrialFeature(token: string): Promise<TrialFeatureStatus> {

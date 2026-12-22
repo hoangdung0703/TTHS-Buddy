@@ -253,7 +253,7 @@ export interface NoteChapter {
 // GET /api/notes/config.
 export interface NotesConfig {
   chapters: NoteChapter[];
-  features: { chapters: boolean; note_fields: boolean; ai_history: boolean };
+  features: { chapters: boolean; note_fields: boolean; ai_history: boolean; note_quiz?: boolean };
   limits: { content_max_chars: number; passage_max_chars: number; note_ask_max_chars: number; list_page_max: number };
 }
 
@@ -277,6 +277,55 @@ export interface NoteAiHistoryItem {
 export interface NoteAiHistory {
   available: boolean;
   items: NoteAiHistoryItem[];
+}
+
+// B8-1: Practice quizzes generated from a student's note (docs/vo-ghi/API-CONTRACT.md 10).
+// Answers and explanations are never returned before POST .../submit.
+export interface NoteQuizQuestion {
+  question_id: string;
+  question_text: string;
+  mcq_options: string[];
+  source_document: "BLTTHS" | "BLHS";
+  dieu_number: string;
+}
+
+export interface NoteQuizSummary {
+  id: string;
+  note_id: string;
+  note_title: string | null;
+  question_count: number;
+  cited_articles: NoteCitedArticle[];
+  last_score: number | null;
+  last_total: number | null;
+  last_submitted_at: string | null;
+  created_at: string;
+}
+
+export interface NoteQuizListResponse {
+  quizzes: NoteQuizSummary[];
+}
+
+export interface NoteQuizDetail extends NoteQuizSummary {
+  questions: NoteQuizQuestion[];
+}
+
+export interface NoteQuizResult {
+  question_id: string;
+  is_correct: boolean;
+  mcq_correct: string;
+  source_document: "BLTTHS" | "BLHS";
+  dieu_number: string;
+  evidence_quote: string;
+  explanation: string;
+}
+
+export interface NoteQuizSubmitResponse {
+  quiz_id: string;
+  note_id: string;
+  score: number;
+  total: number;
+  results: NoteQuizResult[];
+  saved?: boolean;
 }
 
 // ============================================================================

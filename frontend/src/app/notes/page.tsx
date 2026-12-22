@@ -8,11 +8,13 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { ArticleModal } from "@/components/chat/ArticleModal";
 import { CitationPill } from "@/components/chat/CitationPill";
 import { AuthenticatedLayout } from "@/components/layout/AuthenticatedLayout";
+import { NoteQuizSection } from "@/components/notes/NoteQuizSection";
 import { NotesAskPanel, type NotesAskPanelHandle, type WholeNoteAsk } from "@/components/notes/NotesAskPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { analyzeNote, ApiError, apiErrorCode, createNote, deleteNote, getNote, getNotes, getNotesConfig, PASSAGE_MAX_CHARS, updateNote } from "@/lib/api";
+import { isNoteQuizEnabled } from "@/lib/noteQuiz";
 import { chapterLabel, chapterLabelFor, citedToCitation, displayTitle, noteAskLength, noteMatchesQuery } from "@/lib/notesText";
 import type { Citation, Note, NoteChapter, NoteCitedArticle, NotesConfig, NoteUpsertRequest } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -476,6 +478,7 @@ function NotesWorkspace() {
   const config = capabilities.kind === "v2" ? capabilities.config : null;
   const chapters = useMemo(() => (config?.features.chapters ? config.chapters : []), [config]);
   const chapterFilterEnabled = config !== null && config.features.note_fields && chapters.length > 0;
+  const noteQuizEnabled = isNoteQuizEnabled(config);
 
   useEffect(() => {
     getNotesConfig()
@@ -773,58 +776,74 @@ function NotesWorkspace() {
           ) : null}
 
           <div className="grid min-w-0 grid-cols-1 gap-6 2xl:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
-            <div ref={noteColumnRef} data-testid="notes-note-column" className="min-w-0">
-              {isCreating ? (
-                <NoteForm
-                  key="new"
-                  editingNoteId={null}
-                  initial={{ title: "", content: "", tag: "", chapter: "" }}
-                  initialCited={{ cited_articles: [], suggested_chapter: null }}
-                  capabilities={capabilities}
-                  onCancel={() => setIsCreating(false)}
-                  onSaved={handleCreated}
-                />
-              ) : selectedNote !== null ? (
-                isEditing ? (
+            <div data-testid="notes-note-column" className="flex min-w-0 flex-col gap-6">
+              <div ref={noteColumnRef} className="min-w-0">
+                {isCreating ? (
                   <NoteForm
-                    key={`edit-${selectedNote.id}`}
-                    editingNoteId={selectedNote.id}
-                    initial={{
-                      title: selectedNote.title ?? "",
-                      content: selectedNote.content,
-                      tag: selectedNote.tag ?? "",
-                      chapter: selectedNote.chapter ?? ""
-                    }}
-                    initialCited={{
-                      cited_articles: selectedNote.cited_articles ?? null,
-                      suggested_chapter: selectedNote.suggested_chapter ?? null
-                    }}
+                    key="new"
+                    editingNoteId={null}
+                    initial={{ title: "", content: "", tag: "", chapter: "" }}
+                    initialCited={{ cited_articles: [], suggested_chapter: null }}
                     capabilities={capabilities}
-                    onCancel={() => setIsEditing(false)}
-                    onSaved={handleUpdated}
+                    onCancel={() => setIsCreating(false)}
+                    onSaved={handleCreated}
                   />
+                ) : selectedNote !== null ? (
+                  isEditing ? (
+                    <NoteForm
+                      key={`edit-${selectedNote.id}`}
+                      editingNoteId={selectedNote.id}
+                      initial={{
+                        title: selectedNote.title ?? "",
+                        content: selectedNote.content,
+                        tag: selectedNote.tag ?? "",
+                        chapter: selectedNote.chapter ?? ""
+                      }}
+                      initialCited={{
+                        cited_articles: selectedNote.cited_articles ?? null,
+                        suggested_chapter: selectedNote.suggested_chapter ?? null
+                      }}
+                      capabilities={capabilities}
+                      onCancel={() => setIsEditing(false)}
+                      onSaved={handleUpdated}
+                    />
+                  ) : (
+                    <NoteView
+                      note={selectedNote}
+                      chapters={chapters}
+                      onEdit={() => setIsEditing(true)}
+                      onDelete={() => void handleDelete(selectedNote)}
+                    />
+                  )
+                ) : selectedId !== null && detail.status === "missing" ? (
+                  <p data-testid="note-missing" className="rounded-xl border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
+                    Không tìm thấy ghi chú này. Có thể nó đã bị xóa.
+                  </p>
+                ) : selectedId !== null && detail.status === "error" ? (
+                  <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">Không tải được ghi chú. Vui lòng thử lại.</p>
+                ) : selectedId !== null ? (
+                  <div className="h-48 animate-pulse rounded-xl border border-border bg-muted/60" />
                 ) : (
-                  <NoteView
-                    note={selectedNote}
-                    chapters={chapters}
-                    onEdit={() => setIsEditing(true)}
-                    onDelete={() => void handleDelete(selectedNote)}
-                  />
-                )
-              ) : selectedId !== null && detail.status === "missing" ? (
-                <p data-testid="note-missing" className="rounded-xl border border-dashed border-border px-4 py-12 text-center text-sm text-muted-foreground">
-                  Không tìm thấy ghi chú này. Có thể nó đã bị xóa.
-                </p>
-              ) : selectedId !== null && detail.status === "error" ? (
-                <p className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">Không tải được ghi chú. Vui lòng thử lại.</p>
-              ) : selectedId !== null ? (
-                <div className="h-48 animate-pulse rounded-xl border border-border bg-muted/60" />
-              ) : (
-                <div data-testid="notes-pick" className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-4 py-16 text-center">
-                  <NotebookPen className="h-8 w-8 text-muted-foreground" strokeWidth={1.4} />
-                  <p className="text-sm text-muted-foreground">Chọn một ghi chú trong danh sách, hoặc tạo ghi chú mới.</p>
-                </div>
-              )}
+                  <div data-testid="notes-pick" className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-4 py-16 text-center">
+                    <NotebookPen className="h-8 w-8 text-muted-foreground" strokeWidth={1.4} />
+                    <p className="text-sm text-muted-foreground">Chọn một ghi chú trong danh sách, hoặc tạo ghi chú mới.</p>
+                  </div>
+                )}
+              </div>
+
+              {noteQuizEnabled && (isCreating || selectedNote !== null) ? (
+                <NoteQuizSection
+                  noteId={isCreating ? null : selectedNote?.id ?? null}
+                  unsaved={isCreating || isEditing}
+                  unsavedReason={
+                    isCreating
+                      ? "Lưu ghi chú trước khi tạo câu hỏi ôn tập."
+                      : isEditing
+                        ? "Lưu thay đổi trước khi tạo bộ câu hỏi mới."
+                        : null
+                  }
+                />
+              ) : null}
             </div>
 
             <div className="min-w-0 2xl:sticky 2xl:top-6 2xl:max-h-[calc(100vh-7rem)] 2xl:self-start 2xl:overflow-y-auto">

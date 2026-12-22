@@ -1,13 +1,22 @@
 "use client";
 
+import { AlertCircle, BookOpen, Sparkles, Trash2 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { AuthenticatedLayout } from "@/components/layout/AuthenticatedLayout";
+import { NoteQuizModal } from "@/components/quiz/NoteQuizModal";
 import { ProgressRing } from "@/components/quiz/ProgressRing";
 import { Button } from "@/components/ui/button";
-import { getQuizSetsV2 } from "@/lib/api";
-import type { QuizSetSummaryV2 } from "@/lib/types";
+import { useNoteQuizFeature } from "@/hooks/useNoteQuizFeature";
+import { ApiError, apiErrorCode, deleteNoteQuiz, getAllNoteQuizzes, getQuizSetsV2 } from "@/lib/api";
+import {
+  formatNoteQuizDateTime,
+  formatQuizNoteTitle,
+  NOTE_QUIZ_AI_LABEL,
+  noteQuizErrorMessage
+} from "@/lib/noteQuiz";
+import type { NoteQuizSubmitResponse, NoteQuizSummary, QuizSetSummaryV2 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function QuizSetCard({ set }: { set: QuizSetSummaryV2 }) {
@@ -112,9 +121,216 @@ function EmptyBank() {
   );
 }
 
+// B8-1: Separate section for practice quizzes generated from study notes. Completely independent
+// from the curated question bank and never mixed into Dashboard quiz stats.
+function NoteQuizzesSection() {
+  const [quizzes, setQuizzes] = useState<NoteQuizSummary[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [openModal, setOpenModal] = useState<{ noteId: string; quizId: string; opener: HTMLElement | null } | null>(null);
+
+  const loadQuizzes = useCallback((): void => {
+    setLoadError(null);
+    setQuizzes(null);
+    getAllNoteQuizzes()
+      .then(setQuizzes)
+      .catch((error: unknown) => {
+        const status = error instanceof ApiError ? error.status : null;
+        setLoadError(noteQuizErrorMessage(status, apiErrorCode(error)));
+      });
+  }, []);
+
+  useEffect(() => {
+    loadQuizzes();
+  }, [loadQuizzes]);
+
+  async function handleDelete(quiz: NoteQuizSummary): Promise<void> {
+    if (quizzes === null) {
+      return;
+    }
+    const confirmed = window.confirm("Xóa bộ câu hỏi ôn tập này? Hành động này không thể hoàn tác.");
+    if (!confirmed) {
+      return;
+    }
+    const previous = quizzes;
+    setDeleteError(null);
+    setQuizzes(previous.filter((item) => item.id !== quiz.id));
+    try {
+      await deleteNoteQuiz(quiz.note_id, quiz.id);
+    } catch (error: unknown) {
+      if (error instanceof ApiError && error.status === 404) {
+        return;
+      }
+      setQuizzes(previous);
+      setDeleteError("Không xóa được bộ câu hỏi. Vui lòng thử lại.");
+    }
+  }
+
+  function handleSubmitted(quizId: string, response: NoteQuizSubmitResponse): void {
+    if (response.saved === false) {
+      return;
+    }
+    const now = new Date().toISOString();
+    setQuizzes((current) =>
+      current === null
+        ? null
+        : current.map((item) =>
+            item.id === quizId
+              ? { ...item, last_score: response.score, last_total: response.total, last_submitted_at: now }
+              : item
+          )
+    );
+  }
+
+  return (
+    <section
+      data-testid="quiz-note-section"
+      aria-labelledby="quiz-note-heading"
+      className="mt-10 border-t border-rule pt-8"
+    >
+      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h2 id="quiz-note-heading" className="font-serif text-2xl font-light tracking-tight text-foreground">
+            Ôn tập từ Vở ghi
+          </h2>
+          <p className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <span>{NOTE_QUIZ_AI_LABEL}</span>
+          </p>
+        </div>
+        <Button asChild variant="outline" size="sm" className="min-h-11 rounded-full sm:min-h-9">
+          <Link href="/notes">Mở Vở ghi</Link>
+        </Button>
+      </div>
+
+      {deleteError !== null ? <p className="mb-3 text-xs text-red-600">{deleteError}</p> : null}
+
+      {loadError !== null ? (
+        <div
+          role="alert"
+          data-testid="quiz-note-error"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="break-words">{loadError}</span>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={loadQuizzes}>
+            Thử lại
+          </Button>
+        </div>
+      ) : null}
+
+      {quizzes === null && loadError === null ? (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {Array.from({ length: 2 }).map((_, index) => (
+            <div key={index} className="h-32 animate-pulse rounded-xl border border-border bg-muted/60" />
+          ))}
+        </div>
+      ) : null}
+
+      {quizzes !== null && quizzes.length === 0 ? (
+        <div
+          data-testid="quiz-note-empty"
+          className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card/60 px-6 py-8 text-center"
+        >
+          <BookOpen className="h-7 w-7 text-muted-foreground" strokeWidth={1.4} aria-hidden="true" />
+          <p className="max-w-md text-sm font-light text-muted-foreground">
+            Bạn chưa có bộ câu hỏi nào từ Vở ghi. Hãy mở một ghi chú có nêu Điều luật và bấm &quot;Tạo trắc nghiệm&quot; để bắt đầu ôn tập.
+          </p>
+          <Button asChild variant="outline" size="sm" className="rounded-full">
+            <Link href="/notes">Đi tới Vở ghi</Link>
+          </Button>
+        </div>
+      ) : null}
+
+      {quizzes !== null && quizzes.length > 0 ? (
+        <div data-testid="quiz-note-list" className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {quizzes.map((quiz) => {
+            const attempted = quiz.last_score !== null && quiz.last_total !== null;
+            const citedPreview = quiz.cited_articles
+              .slice(0, 4)
+              .map((article) => `Điều ${article.dieu_number} ${article.document}`)
+              .join(", ");
+            return (
+              <article
+                key={quiz.id}
+                data-testid="quiz-note-item"
+                data-quiz-id={quiz.id}
+                className={cn(
+                  "flex min-w-0 flex-col justify-between gap-3 rounded-xl border p-4 shadow-sm",
+                  attempted ? "border-accent/30 bg-accent/[0.06]" : "border-border bg-card"
+                )}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="break-words font-serif text-lg font-light tracking-tight text-foreground">
+                      {formatQuizNoteTitle(quiz.note_title)}
+                    </h3>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {`${quiz.question_count} câu`}
+                      {attempted ? ` · Điểm gần nhất: ${quiz.last_score}/${quiz.last_total}` : " · Chưa làm"}
+                    </p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {`Tạo ${formatNoteQuizDateTime(quiz.created_at)}`}
+                    </p>
+                    {citedPreview.length > 0 ? (
+                      <p className="mt-1.5 break-words text-xs text-foreground/75">
+                        {`Căn cứ: ${citedPreview}${quiz.cited_articles.length > 4 ? "…" : ""}`}
+                      </p>
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="quiz-note-delete"
+                    aria-label="Xóa bộ câu hỏi"
+                    onClick={() => void handleDelete(quiz)}
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-red-100 hover:text-red-600"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={attempted ? "outline" : "default"}
+                    data-testid="quiz-note-start"
+                    onClick={(event) =>
+                      setOpenModal({ noteId: quiz.note_id, quizId: quiz.id, opener: event.currentTarget })
+                    }
+                    className="min-h-11 rounded-full sm:min-h-9"
+                  >
+                    {attempted ? "Làm lại" : "Làm bài"}
+                  </Button>
+                  <Button asChild variant="ghost" size="sm" className="min-h-11 rounded-full sm:min-h-9">
+                    <Link href={`/notes?id=${encodeURIComponent(quiz.note_id)}`}>Xem ghi chú</Link>
+                  </Button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {openModal !== null ? (
+        <NoteQuizModal
+          noteId={openModal.noteId}
+          quizId={openModal.quizId}
+          opener={openModal.opener}
+          onClose={() => setOpenModal(null)}
+          onSubmitted={handleSubmitted}
+        />
+      ) : null}
+    </section>
+  );
+}
+
 export default function QuizPage() {
   const [sets, setSets] = useState<QuizSetSummaryV2[] | null>(null);
   const [loadError, setLoadError] = useState(false);
+  const noteQuizFeature = useNoteQuizFeature();
 
   useEffect(() => {
     loadSets();
@@ -170,6 +386,8 @@ export default function QuizPage() {
             </div>
           </>
         ) : null}
+
+        {noteQuizFeature === "enabled" ? <NoteQuizzesSection /> : null}
 
         <p className="mt-10 text-center text-xs text-muted-foreground">
           Chỉ dành cho mục đích học tập · Không thay thế tư vấn pháp lý chuyên nghiệp
