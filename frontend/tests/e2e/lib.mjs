@@ -144,13 +144,15 @@ export const world = {
   publicLegal: "ok",
   publicLegalRequests: [],
   // Vở ghi (notesBackend.mjs): mode, stored notes and AI history, request log.
-  notes: baseNotes()
+  notes: baseNotes(),
+  // Optional static quiz sets for /quiz regression checks (default empty = EmptyBank).
+  quizSets: []
 };
 
 export function resetWorld() {
   Object.assign(world, { flag: "on", allowedEmails: null, head: null, delay: 0, config: config(), role: "ksv", state: baseState(), utterances: makeUtterances(), turn: null, create: null,
     clerk: baseClerk(), notesPut: null, draftPut: null, finalize: null, clerkBodies: [], decisionPut: null, chat: baseChat(), requests: [],
-    publicLegal: "ok", publicLegalRequests: [], notes: baseNotes() });
+    publicLegal: "ok", publicLegalRequests: [], notes: baseNotes(), quizSets: [] });
 }
 
 // Contract 3.3: role_brief only in a defendant session; for every other role the key is absent.
@@ -206,20 +208,52 @@ async function handleApi(route) {
   if (path === "/api/notes" || path.startsWith("/api/notes/")) {
     const query = new URL(request.url()).searchParams;
     const body = request.postData() ? JSON.parse(request.postData()) : null;
-    return handleNotes(world.notes, { method, path, query, body }, {
+    return handleNotes(world.notes, { method, path, query, body, email }, {
       reply: (status, payload) => route.fulfill(json(status, payload)),
       replyEmpty: (status) => route.fulfill({ status, headers: cors }),
       replySse: (text) => fulfillSse(route, text)
     });
   }
   if (!path.startsWith("/api/trials")) {
+    if (path === "/api/quiz/generate" && method === "POST") {
+      return route.fulfill(json(200, {
+        questions: [
+          {
+            question_id: "static-q1",
+            question_text: "Câu hỏi bộ đề chuẩn giả định 1?",
+            mcq_options: ["Đáp án A", "Đáp án B", "Đáp án C", "Đáp án D"],
+            dieu_number: "118",
+            topic_category: "Biện pháp ngăn chặn"
+          }
+        ]
+      }));
+    }
+    if (path === "/api/quiz/submit" && method === "POST") {
+      const body = JSON.parse(request.postData() ?? "{}");
+      const chosen = body.answers?.[0]?.selected_option;
+      const ok = chosen === "Đáp án A";
+      return route.fulfill(json(200, {
+        score: ok ? 1 : 0,
+        total: 1,
+        saved: true,
+        results: [
+          {
+            question_id: "static-q1",
+            is_correct: ok,
+            mcq_correct: "Đáp án A",
+            dieu_number: "118",
+            explanation: "Giải thích mẫu cho bộ đề chuẩn."
+          }
+        ]
+      }));
+    }
     // The build runs without mock data (build.sh): the other pages get empty but well-formed answers.
     const benign = {
       "/api/dashboard/keywords-yesterday": { keywords: [] },
       "/api/dashboard/weak-topics": { weak_topics: [] },
       "/api/dashboard/stats": { total_quiz_attempts: 0, average_score: 0, dieu_studied_count: 0 },
-      "/api/quiz/sets": { quiz_sets: [] },
-      "/api/quiz/stats": { average_score_percentage: 0, correct_total: 0, questions_total: 0, quiz_sets_attempted: 0, total_quiz_sets: 0 }
+      "/api/quiz/sets": { quiz_sets: world.quizSets },
+      "/api/quiz/stats": { average_score_percentage: 0, correct_total: 0, questions_total: 0, quiz_sets_attempted: 0, total_quiz_sets: world.quizSets.length }
     };
     return route.fulfill(json(200, benign[path] ?? {}));
   }

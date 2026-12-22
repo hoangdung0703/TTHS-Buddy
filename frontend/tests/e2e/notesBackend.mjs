@@ -73,31 +73,101 @@ export function seedNotes() {
   });
 }
 
-export function baseNotes(mode = "v2", { seed = false } = {}) {
+export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQuizAllowedEmails = null } = {}) {
   return {
     mode,
+    // true | false | "omit" (omits features.note_quiz to simulate a pre-B8-1 backend).
+    noteQuiz,
+    // Optional allowlist of emails when noteQuiz is true (mirrors NOTE_QUIZ_ALLOWED_EMAILS).
+    noteQuizAllowedEmails,
     items: seed ? seedNotes() : [],
     // { [noteId]: [history item, newest first] }
     history: {},
+    // B8-1 quizzes: array of stored quiz records (newest first).
+    quizzes: [],
     // Bodies received, for the checks: { method, path, query, body }.
     log: [],
     // Answers 422 note_too_long to the next scope "note" ask whatever the length (the saved note on
     // the server is longer than the copy the page has).
     forceTooLong: false,
     // Milliseconds GET /api/notes waits (a slow list).
-    listDelay: 0
+    listDelay: 0,
+    // Milliseconds POST /api/notes/{id}/quizzes waits (for testing loading/double-click lock).
+    quizCreateDelay: 0,
+    // Optional one-shot error for POST /api/notes/{id}/quizzes: { status, code, message }.
+    quizCreateError: null,
+    // Controls `saved` in POST .../submit response.
+    quizSubmitSaved: true
   };
 }
 
 const ANSWER = `${NOTE_MARK} Câu trả lời mẫu về ghi chú (dữ liệu giả định, chỉ để kiểm bố cục).`;
 const ASK_CITATIONS = [{ dieu_number: "118", dieu_title: "Thời hạn tạm giữ", law_version: BLTTHS_VERSION }];
 
+let quizIdCounter = 0;
+const newQuizId = () => `b7c10000-0000-4000-8000-${String(++quizIdCounter).padStart(12, "0")}`;
+
+// Builds deterministic fake 4-choice questions grounded in the note's cited_articles (for layout & flow tests).
+export function makeFakeNoteQuiz(note, { createdAt = new Date().toISOString() } = {}) {
+  const articles = note.cited_articles && note.cited_articles.length > 0 ? note.cited_articles : [];
+  const primary = articles[0] ?? { document: "BLTTHS", law_version: BLTTHS_VERSION, dieu_number: "118", dieu_title: "Thời hạn tạm giữ", chapter: "VII" };
+  const secondary = articles[1] ?? primary;
+  const questions = [
+    {
+      question_id: "nq-1",
+      question_text: `Câu hỏi giả định 1 về Điều ${primary.dieu_number} ${primary.document} (${NOTE_MARK}): chọn phương án đúng?`,
+      mcq_options: ["Phương án A đúng", "Phương án B sai", "Phương án C sai", "Phương án D sai"],
+      mcq_correct: "Phương án A đúng",
+      source_document: primary.document,
+      dieu_number: primary.dieu_number,
+      evidence_quote: `Trích đoạn giả định Điều ${primary.dieu_number} ${primary.document}.`,
+      explanation: `Giải thích giả định căn cứ Điều ${primary.dieu_number} ${primary.document}.`
+    },
+    {
+      question_id: "nq-2",
+      question_text: `Câu hỏi giả định 2 về Điều ${secondary.dieu_number} ${secondary.document} (${NOTE_MARK}): chọn nhận định chính xác?`,
+      mcq_options: ["Nhận định 1 sai", "Nhận định 2 đúng", "Nhận định 3 sai", "Nhận định 4 sai"],
+      mcq_correct: "Nhận định 2 đúng",
+      source_document: secondary.document,
+      dieu_number: secondary.dieu_number,
+      evidence_quote: `Trích đoạn giả định Điều ${secondary.dieu_number} ${secondary.document}.`,
+      explanation: `Giải thích giả định căn cứ Điều ${secondary.dieu_number} ${secondary.document}.`
+    },
+    {
+      question_id: "nq-3",
+      question_text: `Câu hỏi giả định 3 về Điều ${primary.dieu_number} ${primary.document} (${NOTE_MARK}): thời điểm áp dụng?`,
+      mcq_options: ["Mốc 1 sai", "Mốc 2 sai", "Mốc 3 đúng", "Mốc 4 sai"],
+      mcq_correct: "Mốc 3 đúng",
+      source_document: primary.document,
+      dieu_number: primary.dieu_number,
+      evidence_quote: `Trích đoạn giả định khoản 2 Điều ${primary.dieu_number} ${primary.document}.`,
+      explanation: `Giải thích giả định khoản 2 Điều ${primary.dieu_number} ${primary.document}.`
+    }
+  ];
+  return {
+    id: newQuizId(),
+    note_id: note.id,
+    note_title: note.title,
+    question_count: questions.length,
+    cited_articles: articles,
+    questions,
+    last_score: null,
+    last_total: null,
+    last_submitted_at: null,
+    created_at: createdAt
+  };
+}
+
 // Answers one /api/notes* request. `reply(status, body)` sends JSON, `replyEmpty(status)` a body-less
 // answer, `replySse(text)` an event stream. Returns true when it answered.
-export async function handleNotes(state, { method, path, query, body }, { reply, replyEmpty, replySse }) {
-  state.log.push({ method, path, query: Object.fromEntries(query), body });
+export async function handleNotes(state, { method, path, query, body, email = null }, { reply, replyEmpty, replySse }) {
+  state.log.push({ method, path, query: Object.fromEntries(query), body, email });
   const v2 = state.mode !== "legacy";
   const fields = state.mode === "v2";
+  const quizEnabledForCaller =
+    v2 &&
+    state.noteQuiz === true &&
+    (state.noteQuizAllowedEmails === null || (email !== null && state.noteQuizAllowedEmails.includes(email)));
   const out = (note) => {
     const base = { id: note.id, title: note.title, content: note.content, tag: note.tag, created_at: note.created_at, updated_at: note.updated_at };
     if (!v2) return base;
@@ -105,17 +175,53 @@ export async function handleNotes(state, { method, path, query, body }, { reply,
       ? { ...base, chapter: note.chapter, cited_articles: note.cited_articles, suggested_chapter: suggestChapter(note.cited_articles) }
       : { ...base, chapter: null, cited_articles: null, suggested_chapter: null };
   };
+  const quizSummaryOut = (quiz) => ({
+    id: quiz.id,
+    note_id: quiz.note_id,
+    note_title: quiz.note_title,
+    question_count: quiz.question_count,
+    cited_articles: quiz.cited_articles,
+    last_score: quiz.last_score,
+    last_total: quiz.last_total,
+    last_submitted_at: quiz.last_submitted_at,
+    created_at: quiz.created_at
+  });
+  const quizDetailOut = (quiz) => ({
+    ...quizSummaryOut(quiz),
+    // Strictly strip mcq_correct, explanation, evidence_quote before submission (contract 10).
+    questions: quiz.questions.map(({ question_id, question_text, mcq_options, source_document, dieu_number }) => ({
+      question_id,
+      question_text,
+      mcq_options,
+      source_document,
+      dieu_number
+    }))
+  });
   const err = (status, code, message) => reply(status, { error: { code, message } });
+  const notFound = () => reply(404, { detail: "Not Found" });
   const find = (id) => state.items.find((note) => note.id === id);
   const validChapter = (chapter) => chapter === null || NOTE_CHAPTERS.some((c) => c.number === chapter);
 
   if (path === "/api/notes/config") {
     if (!v2) return replyEmpty(405);
+    const features = { chapters: true, note_fields: fields, ai_history: fields };
+    if (state.noteQuiz !== "omit") {
+      features.note_quiz = quizEnabledForCaller;
+    }
     return reply(200, {
       chapters: NOTE_CHAPTERS,
-      features: { chapters: true, note_fields: fields, ai_history: fields },
+      features,
       limits: { content_max_chars: 20000, passage_max_chars: 3000, note_ask_max_chars: NOTE_ASK_MAX, list_page_max: 100 }
     });
+  }
+  if (path === "/api/notes/quizzes" && method === "GET") {
+    if (!quizEnabledForCaller) return notFound();
+    const limit = Number(query.get("limit") ?? 50);
+    const list = [...state.quizzes]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, limit)
+      .map(quizSummaryOut);
+    return reply(200, { quizzes: list });
   }
   if (path === "/api/notes/analyze" && method === "POST") {
     if (!v2) return replyEmpty(405);
@@ -147,6 +253,93 @@ export async function handleNotes(state, { method, path, query, body }, { reply,
     const sse = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     return replySse(sse("status", { message: "Đang đọc câu hỏi..." }) + sse("answer_delta", { delta: ANSWER })
       + sse("citations", { citations: ASK_CITATIONS, related_articles: [], conversation_id: conversationId, rewritten_question: body.question }) + sse("done", {}));
+  }
+
+  // B8-1: Per-note quiz routes (contract 10).
+  const noteQuizzesMatch = path.match(/^\/api\/notes\/([^/]+)\/quizzes(?:\/([^/]+)(?:\/(submit))?)?$/);
+  if (noteQuizzesMatch) {
+    if (!quizEnabledForCaller) return notFound();
+    const [, noteIdParam, quizIdParam, actionParam] = noteQuizzesMatch;
+    const note = find(noteIdParam);
+    if (!note) return err(404, "http_error", "Note not found");
+
+    if (!quizIdParam && method === "GET") {
+      const limit = Number(query.get("limit") ?? 50);
+      const list = state.quizzes
+        .filter((quiz) => quiz.note_id === note.id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .slice(0, limit)
+        .map(quizSummaryOut);
+      return reply(200, { quizzes: list });
+    }
+    if (!quizIdParam && method === "POST") {
+      if (state.quizCreateDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, state.quizCreateDelay));
+      }
+      if (state.quizCreateError !== null) {
+        const injected = state.quizCreateError;
+        state.quizCreateError = null;
+        return err(injected.status, injected.code, injected.message ?? "error");
+      }
+      const cited = citedArticles(note.title, note.content);
+      if (cited.length === 0) {
+        return err(422, "note_no_articles", "Note cites no valid articles");
+      }
+      const quiz = makeFakeNoteQuiz({ ...note, cited_articles: cited });
+      state.quizzes.unshift(quiz);
+      return reply(201, quizDetailOut(quiz));
+    }
+    const quizIndex = state.quizzes.findIndex((item) => item.id === quizIdParam && item.note_id === note.id);
+    if (quizIndex < 0) return err(404, "http_error", "Quiz not found");
+    const quiz = state.quizzes[quizIndex];
+    if (!actionParam && method === "GET") {
+      return reply(200, quizDetailOut(quiz));
+    }
+    if (!actionParam && method === "DELETE") {
+      state.quizzes.splice(quizIndex, 1);
+      return replyEmpty(204);
+    }
+    if (actionParam === "submit" && method === "POST") {
+      const answers = Array.isArray(body?.answers) ? body.answers : [];
+      const byId = new Map(quiz.questions.map((q) => [q.question_id, q]));
+      const seen = new Set();
+      if (answers.length === 0) return err(400, "note_quiz_invalid_answer", "Invalid answers");
+      for (const answer of answers) {
+        if (!byId.has(answer.question_id) || seen.has(answer.question_id)) {
+          return err(400, "note_quiz_invalid_answer", "Invalid answers");
+        }
+        seen.add(answer.question_id);
+      }
+      const submittedById = new Map(answers.map((a) => [a.question_id, a.selected_option]));
+      let score = 0;
+      const results = quiz.questions.map((q) => {
+        const isCorrect = submittedById.get(q.question_id) === q.mcq_correct;
+        if (isCorrect) score += 1;
+        return {
+          question_id: q.question_id,
+          is_correct: isCorrect,
+          mcq_correct: q.mcq_correct,
+          source_document: q.source_document,
+          dieu_number: q.dieu_number,
+          evidence_quote: q.evidence_quote,
+          explanation: q.explanation
+        };
+      });
+      const saved = state.quizSubmitSaved !== false;
+      if (saved) {
+        quiz.last_score = score;
+        quiz.last_total = quiz.questions.length;
+        quiz.last_submitted_at = new Date().toISOString();
+      }
+      return reply(200, {
+        quiz_id: quiz.id,
+        note_id: note.id,
+        score,
+        total: quiz.questions.length,
+        saved,
+        results
+      });
+    }
   }
 
   const historyMatch = path.match(/^\/api\/notes\/([^/]+)\/ai-history(?:\/([^/]+))?$/);
@@ -211,6 +404,7 @@ export async function handleNotes(state, { method, path, query, body }, { reply,
     if (method === "DELETE") {
       state.items = state.items.filter((item) => item.id !== note.id);
       delete state.history[note.id];
+      state.quizzes = state.quizzes.filter((quiz) => quiz.note_id !== note.id);
       return replyEmpty(204);
     }
   }

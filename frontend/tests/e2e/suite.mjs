@@ -13,6 +13,7 @@ import {
   openHearing, resetWorld, scrollInfo, settled, sseEvent, world
 } from "./lib.mjs";
 import { runLandingChecks } from "./landing.mjs";
+import { runNoteQuizChecks } from "./noteQuiz.mjs";
 import { runNotesChecks } from "./notes.mjs";
 import { ASSESSOR_MARK, CHAIR_MARK, DEBATE_NOTE, ORDER_NOTE, PRONOUNCE_MARK, chairDecisionPut, chairState, chairTurn, newChair } from "./chair.mjs";
 
@@ -2809,6 +2810,9 @@ for (const [width, height] of [[1440, 900], [1920, 1080]]) {
 
 // =============================== Vở ghi ===============================
 await runNotesChecks({ open, shot, waitUntil, consoleMessages });
+
+// =============================== Trắc nghiệm từ Vở ghi (B8-1) ===============================
+await runNoteQuizChecks({ open, shot, waitUntil });
 
 // =============================== Landing page ===============================
 await runLandingChecks({ open, shot, waitUntil });
