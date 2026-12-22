@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import random
 import sys
 import tempfile
 import unittest
@@ -43,6 +44,8 @@ from app.services.note_quiz_service import (
     generate_note_quiz,
     grade_note_quiz,
     select_note_articles,
+    shuffle_mcq_options,
+    strip_pdf_artifacts,
     strip_answer_key,
     validate_quiz_question,
 )
@@ -242,6 +245,125 @@ class GuardAndRetryTests(unittest.TestCase):
         self.assertEqual(err_ctx.exception.attempts, 2)
         self.assertEqual(err_ctx.exception.accepted_count, 2)
         self.assertIn("Soạn đúng 5 câu hỏi", seen_b[1])
+        rejected_items = [item for s in err_ctx.exception.attempt_stats for item in s.rejected_items]
+        self.assertGreaterEqual(len(rejected_items), 4)
+        self.assertTrue(all(
+            "quote_not_in_article" in item["reason"]
+            and item["evidence_quote"] == "không tồn tại trong điều luật này"
+            for item in rejected_items
+        ))
+
+    def test_pdf_artifact_cleanup_matches_real_corpus_noise_without_stripping_legal_numbers(self):
+        # Negative cases: legal numbers, clause markers, uppercase codes, and units must survive intact.
+        preserved_input = (
+            "1. Thời hạn tạm giữ không quá 03 ngày theo Điều 118, nuôi con dưới 36 tháng.\n"
+            "2. Luật số 99/2025/QH15, biểu mẫu 22-HS, Nghị định NĐ-CP, dung tích (m3) và diện tích (m2).\n"
+            "64\n"
+            "Văn bản gửi cho44 Viện kiểm sát được45 phê chuẩn, có thẩm quyền46 tại cấp xã47; "
+            "nếu không thì76 gửi đơn vị77 liên quan."
+        )
+        cleaned = strip_pdf_artifacts(preserved_input)
+        for must_keep in ("1. ", "2. ", "03 ngày", "Điều 118", "36 tháng", "99/2025/QH15", "22-HS", "NĐ-CP", "(m3)", "(m2)"):
+            self.assertIn(must_keep, cleaned)
+        for noisy_token in ("cho44", "được45", "quyền46", "xã47", "thì76", "vị77"):
+            self.assertNotIn(noisy_token, cleaned)
+        self.assertIn("gửi cho Viện kiểm sát được phê chuẩn, có thẩm quyền tại cấp xã", cleaned)
+        self.assertIn("nếu không thì gửi đơn vị liên quan", cleaned)
+        self.assertNotIn("\n64\n", cleaned)
+
+        # End-to-end quote validation against an article with real PDF artifacts from BLTTHS 117-119/147.
+        noisy_payloads = [
+            _payload(
+                BLTTHS_DOCUMENT,
+                "117",
+                "Tạm giữ",
+                "1. Tạm giữ được áp dụng không quá 03 ngày và phải gửi cho44 Viện kiểm sát\n"
+                "64\n"
+                "có thẩm quyền46 chuẩn trước khi thi hành; văn bản sửa đổi theo Luật 99/2025/QH15.",
+            ),
+            _payload(
+                BLTTHS_DOCUMENT,
+                "118",
+                "Thời hạn tạm giữ",
+                "1. Thời hạn tạm giữ không quá 03 ngày; khi gia hạn phải được45 Viện kiểm sát phê chuẩn.",
+            ),
+        ]
+        noisy_cat = build_catalog(noisy_payloads)
+        sel = select_note_articles("Điều 117 BLTTHS và Điều 118 BLTTHS", noisy_cat)
+        noisy_ctx = build_legal_context(sel, noisy_payloads)
+
+        # Clean quote spanning glued footnote digits & standalone page number line must pass.
+        q_clean = _valid_question(
+            1,
+            dieu="117",
+            quote="gửi cho Viện kiểm sát có thẩm quyền chuẩn trước khi thi hành",
+        )
+        ok, reasons = validate_quiz_question(q_clean, noisy_ctx)
+        self.assertIsNotNone(ok, f"Clean quote should pass PDF artifact normalization: {reasons}")
+
+        # Quote referencing Điều 118 with cleaned `được45` must pass.
+        q_118 = _valid_question(
+            2,
+            dieu="118",
+            quote="khi gia hạn phải được Viện kiểm sát phê chuẩn",
+        )
+        ok_118, reasons_118 = validate_quiz_question(q_118, noisy_ctx)
+        self.assertIsNotNone(ok_118, f"Clean quote for 118 should pass: {reasons_118}")
+
+        # Altered statutory number (`05 ngày` vs `03 ngày`) must STILL fail.
+        q_wrong_num = _valid_question(
+            3,
+            dieu="117",
+            quote="Tạm giữ được áp dụng không quá 05 ngày và phải gửi cho Viện kiểm sát",
+        )
+        bad_num, r_num = validate_quiz_question(q_wrong_num, noisy_ctx)
+        self.assertIsNone(bad_num)
+        self.assertIn("quote_not_in_article", r_num)
+
+        # Altered uppercase document code (`QH14` vs `QH15`) must STILL fail.
+        q_wrong_code = _valid_question(
+            4,
+            dieu="117",
+            quote="văn bản sửa đổi theo Luật 99/2025/QH14.",
+        )
+        bad_code, r_code = validate_quiz_question(q_wrong_code, noisy_ctx)
+        self.assertIsNone(bad_code)
+        self.assertIn("quote_not_in_article", r_code)
+
+    def test_mcq_options_shuffled_preserves_correct_answer_and_spreads_positions(self):
+        settings = SimpleNamespace(gemini_chat_model="fake")
+        rng = random.Random(42)
+        body = json.dumps({"questions": [_valid_question(i) for i in range(1, 6)]}, ensure_ascii=False)
+
+        def fake_call(sys_p, usr_p, settings, schema, **kw):
+            return GeminiJsonResult(body, "fake", 0.01, 200, 50, 10, 0, "STOP")
+
+        position_counts = {0: 0, 1: 0, 2: 0, 3: 0}
+        for _ in range(40):
+            res = asyncio.run(generate_note_quiz(
+                note_text="Điều 118 BLTTHS",
+                legal_context=self.ctx,
+                settings=settings,
+                call_fn=fake_call,
+                rng=rng,
+            ))
+            for idx, q in enumerate(res.questions, start=1):
+                expected_opts = set(_valid_question(idx)["mcq_options"])
+                self.assertEqual(set(q["mcq_options"]), expected_opts)
+                self.assertEqual(q["mcq_correct"], _valid_question(idx)["mcq_correct"])
+                self.assertIn(q["mcq_correct"], q["mcq_options"])
+                position_counts[q["mcq_options"].index(q["mcq_correct"])] += 1
+
+        # Across 200 questions, all 4 positions must be populated (well away from the old 82% A/B bias).
+        for pos, count in position_counts.items():
+            self.assertGreaterEqual(count, 25, f"Position {pos} under-represented: {position_counts}")
+
+        # Direct helper check does not mutate original list.
+        orig = _valid_question(1)
+        orig_copy = list(orig["mcq_options"])
+        shuffled = shuffle_mcq_options(orig, rng=random.Random(7))
+        self.assertEqual(orig["mcq_options"], orig_copy)
+        self.assertIn(shuffled["mcq_correct"], shuffled["mcq_options"])
 
 
 # --- Route + Quota + Feature Flag + Missing Migration 0017 Tests ---------------------------------
@@ -528,10 +650,12 @@ class NoteQuizRoutesTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/notes/{self.note_with_law_id}/quizzes/{quiz_id}").status_code, 404)
         self.current_user = self.user_a
 
-        # Server-side submit: 3 right, 2 wrong
+        # Server-side submit: 3 right, 2 wrong (options are shuffled, so match by text)
         answers = []
         for idx, q in enumerate(data["questions"], start=1):
-            chosen = q["mcq_options"][0] if idx <= 3 else q["mcq_options"][1]
+            right_opt = f"Không quá 03 ngày (đáp án {idx})"
+            wrong_opt = next(opt for opt in q["mcq_options"] if opt != right_opt)
+            chosen = right_opt if idx <= 3 else wrong_opt
             answers.append({"question_id": q["question_id"], "selected_option": chosen})
         sub = self.client.post(
             f"/api/notes/{self.note_with_law_id}/quizzes/{quiz_id}/submit",
@@ -632,6 +756,7 @@ class EvalFixtureAndDryRunTests(unittest.TestCase):
             lines = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(lines), 20)
             self.assertTrue(all(r["status"] == "ok" and r["accepted_count"] == 5 for r in lines))
+            self.assertTrue(all(isinstance(r.get("rejected_questions"), list) for r in lines))
 
 
 if __name__ == "__main__":

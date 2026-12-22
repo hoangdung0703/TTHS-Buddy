@@ -458,11 +458,15 @@ async def _run_eval(args: argparse.Namespace) -> int:
                     "thinking_tokens": sum(s.thinking_tokens for s in gen.attempt_stats),
                     "cached_tokens": sum(s.cached_tokens for s in gen.attempt_stats),
                     "failure_reasons": sorted({r for s in gen.attempt_stats for r in s.rejection_reasons}),
+                    "rejected_questions": [
+                        item for s in gen.attempt_stats for item in s.rejected_items
+                    ],
                     "questions": gen.questions,
                 }
                 records.append(rec)
             except NoteQuizGenerationFailed as err:
                 consecutive_errors += 1
+                err_stats = getattr(err, "attempt_stats", None) or []
                 records.append({
                     "note_id": note.note_id,
                     "category": note.category,
@@ -473,11 +477,14 @@ async def _run_eval(args: argparse.Namespace) -> int:
                     "attempts": err.attempts,
                     "accepted_count": err.accepted_count,
                     "latency_seconds": round(time.monotonic() - started, 3),
-                    "prompt_tokens": 0,
-                    "output_tokens": 0,
-                    "thinking_tokens": 0,
-                    "cached_tokens": 0,
+                    "prompt_tokens": sum(s.prompt_tokens for s in err_stats),
+                    "output_tokens": sum(s.output_tokens for s in err_stats),
+                    "thinking_tokens": sum(s.thinking_tokens for s in err_stats),
+                    "cached_tokens": sum(s.cached_tokens for s in err_stats),
                     "failure_reasons": err.reasons,
+                    "rejected_questions": [
+                        item for s in err_stats for item in s.rejected_items
+                    ],
                     "questions": [],
                 })
             except _BudgetExhausted as err:
@@ -503,6 +510,7 @@ async def _run_eval(args: argparse.Namespace) -> int:
                     "thinking_tokens": 0,
                     "cached_tokens": 0,
                     "failure_reasons": [type(err).__name__],
+                    "rejected_questions": [],
                     "questions": [],
                 })
 

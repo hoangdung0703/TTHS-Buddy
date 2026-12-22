@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import unicodedata
 from collections import Counter
@@ -55,16 +56,34 @@ UNVERIFIED_NOTE_DIEU_PLACEHOLDER = "[Điều chưa xác thực]"
 _SHORT_TO_DOC = {"BLTTHS": BLTTHS_DOCUMENT, "BLHS": BLHS_DOCUMENT}
 _DOC_TO_SHORT = {BLTTHS_DOCUMENT: "BLTTHS", BLHS_DOCUMENT: "BLHS"}
 _WHITESPACE = re.compile(r"\s+")
+# Lowercase Latin + Vietnamese letters (NFC) for stripping glued PDF footnote digits
+# (e.g. "cho44" -> "cho", "quyền46" -> "quyền") without touching uppercase codes (QH15, NĐ-CP).
+_VI_LOWER_CHARS = "".join(
+    chr(cp)
+    for cp in range(0x0061, 0x1F00)
+    if chr(cp).isalpha() and chr(cp).islower()
+)
+_PDF_PAGE_NUMBER_LINE = re.compile(r"(?m)^[ \t]*\d{1,4}[ \t]*$")
+_PDF_GLUED_FOOTNOTE = re.compile(
+    rf"(?<![\w\-/])([{re.escape(_VI_LOWER_CHARS)}]{{2,}})(\d{{1,3}})(?![\w\-/])"
+)
 
 
 class NoteQuizGenerationFailed(Exception):
     """Raised when fewer than MIN_ACCEPTED_QUESTIONS pass the guards after retry."""
 
-    def __init__(self, reasons: list[str], accepted_count: int, attempts: int):
+    def __init__(
+        self,
+        reasons: list[str],
+        accepted_count: int,
+        attempts: int,
+        attempt_stats: list["AttemptStats"] | None = None,
+    ):
         super().__init__(f"note quiz generation failed: {accepted_count} accepted after {attempts} attempts")
         self.reasons = reasons
         self.accepted_count = accepted_count
         self.attempts = attempts
+        self.attempt_stats = list(attempt_stats) if attempt_stats else []
 
 
 @dataclass(frozen=True)
@@ -92,6 +111,7 @@ class AttemptStats:
     output_tokens: int
     thinking_tokens: int
     cached_tokens: int
+    rejected_items: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -103,9 +123,36 @@ class NoteQuizGenerationResult:
     truncated_context: bool = False
 
 
-def normalize_for_match(value: str) -> str:
-    """NFC + collapsed whitespace + casefold for robust quote-in-article matching."""
-    return _WHITESPACE.sub(" ", unicodedata.normalize("NFC", value or "")).strip().casefold()
+def strip_pdf_artifacts(value: str) -> str:
+    """Strips confirmed PDF extraction noise from statutory text before quote matching.
+
+    Removes only:
+      1. Standalone page-number lines (digits + whitespace on their own line; preserves `1. ` clauses).
+      2. Footnote digits glued to the end of a >=2-char lowercase Vietnamese word (e.g. `cho44`,
+         `được45`, `quyền46`), while preserving uppercase codes (`QH15`, `22-HS`, `NĐ-CP`),
+         standalone numbers (`03 ngày`, `36 tháng`, `Điều 118`), and 1-letter units (`m2`, `m3`).
+    """
+    text = unicodedata.normalize("NFC", value or "")
+    text = _PDF_PAGE_NUMBER_LINE.sub(" ", text)
+    text = _PDF_GLUED_FOOTNOTE.sub(r"\1", text)
+    return text
+
+
+def normalize_for_match(value: str, *, strip_pdf_noise: bool = False) -> str:
+    """NFC + optional PDF artifact cleanup + collapsed whitespace + casefold."""
+    text = strip_pdf_artifacts(value) if strip_pdf_noise else unicodedata.normalize("NFC", value or "")
+    return _WHITESPACE.sub(" ", text).strip().casefold()
+
+
+def shuffle_mcq_options(
+    question: dict[str, Any],
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Returns a copy of `question` with `mcq_options` shuffled and `mcq_correct` preserved."""
+    options = list(question["mcq_options"])
+    shuffler = rng if rng is not None else random.SystemRandom()
+    shuffler.shuffle(options)
+    return {**question, "mcq_options": options}
 
 
 def select_note_articles(
@@ -252,11 +299,11 @@ def validate_quiz_question(raw: Any, legal_context: LegalContext) -> tuple[dict[
     if article is None:
         reasons.append("article_not_in_pack")
     else:
-        norm_quote = normalize_for_match(evidence_quote)
+        norm_quote = normalize_for_match(evidence_quote, strip_pdf_noise=True)
         if len(norm_quote) < MIN_EVIDENCE_QUOTE_CHARS:
             reasons.append("quote_too_short")
         else:
-            article_norm = normalize_for_match(article.prompt_block())
+            article_norm = normalize_for_match(article.prompt_block(), strip_pdf_noise=True)
             if norm_quote not in article_norm:
                 reasons.append("quote_not_in_article")
 
@@ -305,10 +352,12 @@ async def generate_note_quiz(
     legal_context: LegalContext,
     settings: Settings,
     call_fn=None,
+    rng: random.Random | None = None,
 ) -> NoteQuizGenerationResult:
     """Generates up to 5 guarded questions from `legal_context`, with at most 1 retry.
 
     `call_fn`: optional injectable callable matching `generate_json_with_usage` for dry-runs/tests.
+    `rng`: optional random.Random instance for deterministic option shuffling in tests.
     """
     invoke = call_fn or generate_json_with_usage
     masked_note, _ = guard.mask_unverified_citations(
@@ -347,6 +396,7 @@ async def generate_note_quiz(
         raw_items, parse_errors = _parse_questions_json(res.text)
         valid_batch: list[dict[str, Any]] = []
         reasons: list[str] = list(parse_errors)
+        rejected_items: list[dict[str, Any]] = []
         rejected = 0
         local_seen: set[str] = set()
         for item in raw_items:
@@ -354,11 +404,30 @@ async def generate_note_quiz(
             if cleaned is None:
                 rejected += 1
                 reasons.extend(item_reasons)
+                rejected_items.append({
+                    "attempt": attempt_num,
+                    "reason": ", ".join(item_reasons),
+                    "reasons": item_reasons,
+                    "source_document": str(item.get("source_document") or "").strip().upper()
+                    if isinstance(item, dict) else "",
+                    "dieu_number": str(item.get("dieu_number") or "").strip()
+                    if isinstance(item, dict) else "",
+                    "evidence_quote": str(item.get("evidence_quote") or "")
+                    if isinstance(item, dict) else "",
+                })
                 continue
             q_key = normalize_for_match(cleaned["question_text"])
             if q_key in local_seen or (existing is not None and q_key in seen_questions):
                 rejected += 1
                 reasons.append("duplicate_question")
+                rejected_items.append({
+                    "attempt": attempt_num,
+                    "reason": "duplicate_question",
+                    "reasons": ["duplicate_question"],
+                    "source_document": cleaned["source_document"],
+                    "dieu_number": cleaned["dieu_number"],
+                    "evidence_quote": cleaned["evidence_quote"],
+                })
                 continue
             local_seen.add(q_key)
             valid_batch.append(cleaned)
@@ -376,6 +445,7 @@ async def generate_note_quiz(
             output_tokens=res.output_tokens,
             thinking_tokens=res.thinking_tokens,
             cached_tokens=res.cached_tokens,
+            rejected_items=rejected_items,
         ))
         return valid_batch, sorted(set(reasons))
 
@@ -426,10 +496,12 @@ async def generate_note_quiz(
             "Note quiz failed closed: accepted=%d attempts=%d reasons=%s",
             len(accepted), len(attempt_stats), last_reasons[:10],
         )
-        raise NoteQuizGenerationFailed(last_reasons, len(accepted), len(attempt_stats))
+        raise NoteQuizGenerationFailed(
+            last_reasons, len(accepted), len(attempt_stats), attempt_stats=attempt_stats
+        )
 
     final_questions = [
-        {"question_id": f"nq-{idx}", **q}
+        {"question_id": f"nq-{idx}", **shuffle_mcq_options(q, rng=rng)}
         for idx, q in enumerate(accepted[:TARGET_QUESTIONS], start=1)
     ]
     return NoteQuizGenerationResult(
