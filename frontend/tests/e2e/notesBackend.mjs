@@ -6,11 +6,14 @@
 //                 `q`/`chapter`/`limit` ignored, notes without the new fields.
 // Note texts are fictional study notes, only for layout and behaviour checks. Điều titles and chương
 // ranges were checked against ingestion/chunks.json (Điều 117, 118, 119 BLTTHS; Điều 173 BLHS).
+import { createHash } from "node:crypto";
 
 export const NOTE_MARK = "GHI-CHU-E2E";
 export const BLTTHS_VERSION = "BLTTHS 2015 (số 101/2015/QH13, sửa đổi bổ sung 2021)";
 export const BLHS_VERSION = "BLHS - Văn bản hợp nhất năm 2025";
 export const NOTE_ASK_MAX = 3000;
+export const NOTE_CHECK_MAX = 6000;
+export const NOTE_CHECK_PROMPT_VERSION = "b7-v1";
 
 export const NOTE_CHAPTERS = [
   { number: "I", title: "PHẠM VI ĐIỀU CHỈNH, NHIỆM VỤ, HIỆU LỰC CỦA BỘ LUẬT TỐ TỤNG HÌNH SỰ", dieu_from: "1", dieu_to: "6", dieu_count: 6 },
@@ -73,7 +76,17 @@ export function seedNotes() {
   });
 }
 
-export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQuizAllowedEmails = null, pinMode = "v2" } = {}) {
+export function baseNotes(
+  mode = "v2",
+  {
+    seed = false,
+    noteQuiz = false,
+    noteQuizAllowedEmails = null,
+    noteCheck = false,
+    noteCheckAllowedEmails = null,
+    pinMode = "v2"
+  } = {}
+) {
   return {
     mode,
     // "v2" (migration 0018 applied), "no_pin_migration" (503 notes_pin_unavailable on PATCH is_pinned),
@@ -83,11 +96,23 @@ export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQui
     noteQuiz,
     // Optional allowlist of emails when noteQuiz is true (mirrors NOTE_QUIZ_ALLOWED_EMAILS).
     noteQuizAllowedEmails,
+    // true | false | "omit" (omits features.note_check to simulate a pre-B7 backend).
+    noteCheck,
+    // Optional allowlist of emails when noteCheck is true (mirrors NOTE_CHECK_ALLOWED_EMAILS).
+    noteCheckAllowedEmails,
     items: seed ? seedNotes() : [],
     // { [noteId]: [history item, newest first] }
     history: {},
     // B8-1 quizzes: array of stored quiz records (newest first).
     quizzes: [],
+    // B7 note checks: { [noteId]: { content_hash, prompt_version, checked_at, cited_articles, flags } }.
+    checks: {},
+    // Optional per-note flags override for POST /check: { [noteId]: NoteCheckFlag[] | ((note) => NoteCheckFlag[]) }.
+    checkFlagsByNote: {},
+    // Milliseconds POST /api/notes/{id}/check waits (for testing busy/double-click lock).
+    checkDelay: 0,
+    // Optional one-shot error for POST /api/notes/{id}/check: { status, code, message }.
+    checkError: null,
     // Bodies received, for the checks: { method, path, query, body }.
     log: [],
     // Answers 422 note_too_long to the next scope "note" ask whatever the length (the saved note on
@@ -102,6 +127,28 @@ export function baseNotes(mode = "v2", { seed = false, noteQuiz = false, noteQui
     // Controls `saved` in POST .../submit response.
     quizSubmitSaved: true
   };
+}
+
+function noteCheckContentHash(note) {
+  const payload = `${(note.title ?? "").trim()}\n${note.content}`;
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function defaultCheckFlags(note) {
+  if (/05 ngày/i.test(note.content)) {
+    return [
+      {
+        source_document: "BLTTHS",
+        dieu_number: "118",
+        note_excerpt: "thời hạn tạm giữ ban đầu không quá 05 ngày",
+        law_quote: "Thời hạn tạm giữ không quá 03 ngày kể từ khi Cơ quan điều tra",
+        category: "number_or_deadline",
+        confidence: "high",
+        brief_reason: "Nên đối chiếu lại thời hạn tạm giữ ban đầu tại Điều 118 BLTTHS (không quá 03 ngày)."
+      }
+    ];
+  }
+  return [];
 }
 
 const ANSWER = `${NOTE_MARK} Câu trả lời mẫu về ghi chú (dữ liệu giả định, chỉ để kiểm bố cục).`;
@@ -171,6 +218,10 @@ export async function handleNotes(state, { method, path, query, body, email = nu
     v2 &&
     state.noteQuiz === true &&
     (state.noteQuizAllowedEmails === null || (email !== null && state.noteQuizAllowedEmails.includes(email)));
+  const checkEnabledForCaller =
+    v2 &&
+    state.noteCheck === true &&
+    (state.noteCheckAllowedEmails === null || (email !== null && state.noteCheckAllowedEmails.includes(email)));
   const out = (note) => {
     const base = { id: note.id, title: note.title, content: note.content, tag: note.tag, created_at: note.created_at, updated_at: note.updated_at };
     if (!v2) return base;
@@ -217,6 +268,9 @@ export async function handleNotes(state, { method, path, query, body, email = nu
     if (state.noteQuiz !== "omit") {
       features.note_quiz = quizEnabledForCaller;
     }
+    if (state.noteCheck !== "omit") {
+      features.note_check = checkEnabledForCaller;
+    }
     return reply(200, {
       chapters: NOTE_CHAPTERS,
       features,
@@ -262,6 +316,104 @@ export async function handleNotes(state, { method, path, query, body, email = nu
     const sse = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     return replySse(sse("status", { message: "Đang đọc câu hỏi..." }) + sse("answer_delta", { delta: ANSWER })
       + sse("citations", { citations: ASK_CITATIONS, related_articles: [], conversation_id: conversationId, rewritten_question: body.question }) + sse("done", {}));
+  }
+
+  // B7: Per-note contradiction check routes (contract 11).
+  const noteCheckMatch = path.match(/^\/api\/notes\/([^/]+)\/check$/);
+  if (noteCheckMatch) {
+    if (!checkEnabledForCaller) return notFound();
+    const note = find(noteCheckMatch[1]);
+    if (!note) return err(404, "http_error", "Note not found");
+    const contentHash = noteCheckContentHash(note);
+    const cited = citedArticles(note.title, note.content);
+    const stored = state.checks[note.id] ?? null;
+
+    if (method === "GET") {
+      if (!stored) {
+        return reply(200, {
+          status: "none",
+          cached: null,
+          note_id: note.id,
+          content_hash: contentHash,
+          prompt_version: NOTE_CHECK_PROMPT_VERSION,
+          checked_at: null,
+          cited_articles: cited,
+          flags: []
+        });
+      }
+      if (stored.content_hash === contentHash && stored.prompt_version === NOTE_CHECK_PROMPT_VERSION) {
+        return reply(200, {
+          status: "fresh",
+          cached: null,
+          note_id: note.id,
+          content_hash: contentHash,
+          prompt_version: NOTE_CHECK_PROMPT_VERSION,
+          checked_at: stored.checked_at,
+          cited_articles: stored.cited_articles,
+          flags: stored.flags
+        });
+      }
+      return reply(200, {
+        status: "stale",
+        cached: null,
+        note_id: note.id,
+        content_hash: contentHash,
+        prompt_version: NOTE_CHECK_PROMPT_VERSION,
+        checked_at: stored.checked_at,
+        cited_articles: cited,
+        flags: []
+      });
+    }
+
+    if (method === "POST") {
+      if (state.checkDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, state.checkDelay));
+      }
+      if (state.checkError !== null) {
+        const injected = state.checkError;
+        state.checkError = null;
+        return err(injected.status, injected.code, injected.message ?? "error");
+      }
+      const combinedLen = note.title ? note.title.length + 1 + note.content.length : note.content.length;
+      if (combinedLen > NOTE_CHECK_MAX) {
+        return err(422, "note_too_long", "Note exceeds 6000 characters");
+      }
+      if (cited.length === 0) {
+        return err(422, "note_no_articles", "Note cites no valid articles");
+      }
+      if (stored && stored.content_hash === contentHash && stored.prompt_version === NOTE_CHECK_PROMPT_VERSION) {
+        return reply(200, {
+          status: "fresh",
+          cached: true,
+          note_id: note.id,
+          content_hash: contentHash,
+          prompt_version: NOTE_CHECK_PROMPT_VERSION,
+          checked_at: stored.checked_at,
+          cited_articles: stored.cited_articles,
+          flags: stored.flags
+        });
+      }
+      const override = state.checkFlagsByNote[note.id];
+      const flags = typeof override === "function" ? override(note) : Array.isArray(override) ? override : defaultCheckFlags(note);
+      const record = {
+        content_hash: contentHash,
+        prompt_version: NOTE_CHECK_PROMPT_VERSION,
+        checked_at: new Date().toISOString(),
+        cited_articles: cited,
+        flags
+      };
+      state.checks[note.id] = record;
+      return reply(200, {
+        status: "fresh",
+        cached: false,
+        note_id: note.id,
+        content_hash: contentHash,
+        prompt_version: NOTE_CHECK_PROMPT_VERSION,
+        checked_at: record.checked_at,
+        cited_articles: cited,
+        flags
+      });
+    }
   }
 
   // B8-1: Per-note quiz routes (contract 10).
@@ -470,6 +622,7 @@ export async function handleNotes(state, { method, path, query, body, email = nu
     if (method === "DELETE") {
       state.items = state.items.filter((item) => item.id !== note.id);
       delete state.history[note.id];
+      delete state.checks[note.id];
       state.quizzes = state.quizzes.filter((quiz) => quiz.note_id !== note.id);
       return replyEmpty(204);
     }

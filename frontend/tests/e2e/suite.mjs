@@ -13,6 +13,7 @@ import {
   openHearing, resetWorld, scrollInfo, settled, sseEvent, world
 } from "./lib.mjs";
 import { runLandingChecks } from "./landing.mjs";
+import { runNoteCheckChecks } from "./noteCheck.mjs";
 import { runNoteQuizChecks } from "./noteQuiz.mjs";
 import { runNotesChecks } from "./notes.mjs";
 import { runPolishChecks } from "./polish.mjs";
@@ -2814,6 +2815,9 @@ await runNotesChecks({ open, shot, waitUntil, consoleMessages });
 
 // =============================== Trắc nghiệm từ Vở ghi (B8-1) ===============================
 await runNoteQuizChecks({ open, shot, waitUntil });
+
+// =============================== Kiểm tra ghi chú với luật (B7) ===============================
+await runNoteCheckChecks({ open, shot, waitUntil });
 
 // =============================== Landing page ===============================
 await runLandingChecks({ open, shot, waitUntil });
