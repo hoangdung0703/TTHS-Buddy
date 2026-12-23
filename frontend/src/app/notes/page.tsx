@@ -8,12 +8,14 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { ArticleModal } from "@/components/chat/ArticleModal";
 import { CitationPill } from "@/components/chat/CitationPill";
 import { AuthenticatedLayout } from "@/components/layout/AuthenticatedLayout";
+import { NoteCheckSection } from "@/components/notes/NoteCheckSection";
 import { NoteQuizSection } from "@/components/notes/NoteQuizSection";
 import { NotesAskPanel, type NotesAskPanelHandle, type WholeNoteAsk } from "@/components/notes/NotesAskPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { analyzeNote, ApiError, apiErrorCode, createNote, deleteNote, getNote, getNotes, getNotesConfig, PASSAGE_MAX_CHARS, patchNote, updateNote } from "@/lib/api";
+import { buildNoteCheckAskPayload, isNoteCheckEnabled } from "@/lib/noteCheck";
 import { isNoteQuizEnabled } from "@/lib/noteQuiz";
 import {
   chapterLabel,
@@ -147,7 +149,8 @@ function NoteForm({
   onCancel,
   onSaved,
   onAutoSaved,
-  onUnsavedChange
+  onUnsavedChange,
+  onContentEdited
 }: {
   editingNoteId: string | null;
   initial: NoteFormState;
@@ -157,6 +160,7 @@ function NoteForm({
   onSaved: (note: Note) => void;
   onAutoSaved?: (note: Note) => void;
   onUnsavedChange?: (unsaved: boolean) => void;
+  onContentEdited?: () => void;
 }) {
   const [form, setForm] = useState<NoteFormState>(initial);
   const [lastSaved, setLastSaved] = useState<NoteDraftSnapshot>(() => normalizeNoteDraft(initial));
@@ -195,6 +199,9 @@ function NoteForm({
     const next = { ...form, ...patch };
     setForm(next);
     onUnsavedChange?.(editingNoteId === null || isNoteDraftDirty(next, lastSaved) || saving);
+    if ("title" in patch || "content" in patch) {
+      onContentEdited?.();
+    }
   }
 
   useEffect(() => {
@@ -710,6 +717,7 @@ function NotesWorkspace() {
   const [isCreating, setIsCreating] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editorUnsaved, setEditorUnsaved] = useState(false);
+  const [contentEditRevision, setContentEditRevision] = useState(0);
   const [detail, setDetail] = useState<DetailState>({ status: "idle" });
   const listRequestRef = useRef(0);
   const deletedIdsRef = useRef(new Set<string>());
@@ -724,6 +732,7 @@ function NotesWorkspace() {
   const chapterFilterEnabled = config !== null && config.features.note_fields && chapters.length > 0;
   const pinAndSortEnabled = capabilities.kind === "v2";
   const noteQuizEnabled = isNoteQuizEnabled(config);
+  const noteCheckEnabled = isNoteCheckEnabled(config);
 
   useEffect(() => {
     getNotesConfig()
@@ -805,6 +814,7 @@ function NotesWorkspace() {
   useEffect(() => {
     setIsEditing(false);
     setEditorUnsaved(false);
+    setContentEditRevision(0);
     if (selectedId === null) {
       setDetail({ status: "idle" });
       return;
@@ -1175,6 +1185,7 @@ function NotesWorkspace() {
                       onSaved={handleUpdated}
                       onAutoSaved={handleAutoSaved}
                       onUnsavedChange={setEditorUnsaved}
+                      onContentEdited={() => setContentEditRevision((count) => count + 1)}
                     />
                   ) : (
                     <NoteView
@@ -1205,6 +1216,25 @@ function NotesWorkspace() {
                   </div>
                 )}
               </div>
+
+              {noteCheckEnabled && (isCreating || selectedNote !== null) ? (
+                <NoteCheckSection
+                  noteId={isCreating ? null : selectedNote?.id ?? null}
+                  unsaved={hasUnsavedChanges}
+                  unsavedReason={
+                    isCreating
+                      ? "Lưu ghi chú trước khi kiểm tra với luật."
+                      : hasUnsavedChanges
+                        ? "Đang chờ lưu thay đổi trước khi kiểm tra với luật."
+                        : null
+                  }
+                  editRevision={contentEditRevision}
+                  onAskFlag={(flag) => {
+                    const payload = buildNoteCheckAskPayload(flag);
+                    askPanelRef.current?.loadPassage(payload.passage, payload.question);
+                  }}
+                />
+              ) : null}
 
               {noteQuizEnabled && (isCreating || selectedNote !== null) ? (
                 <NoteQuizSection

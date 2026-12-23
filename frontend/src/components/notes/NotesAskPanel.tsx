@@ -33,9 +33,10 @@ interface AskTurn {
 }
 
 export interface NotesAskPanelHandle {
-  // Called by the page when the student presses "Hỏi AI về đoạn này". A new passage starts a new
-  // conversation: follow-up questions are about the passage they were asked against.
-  loadPassage: (passage: string) => void;
+  // Called by the page when the student presses "Hỏi AI về đoạn này" or "Hỏi AI đối chiếu" on a
+  // B7 flag card. A new passage starts a new conversation: follow-up questions are about the
+  // passage they were asked against.
+  loadPassage: (passage: string, initialQuestion?: string) => void;
 }
 
 // "Đối chiếu cả ghi chú" for the note shown on the page (docs/vo-ghi/API-CONTRACT.md 7). The
@@ -176,9 +177,12 @@ export const NotesAskPanel = forwardRef<NotesAskPanelHandle, NotesAskPanelProps>
   }
 
   useImperativeHandle(ref, () => ({
-    loadPassage: (nextPassage: string) => {
+    loadPassage: (nextPassage: string, initialQuestion?: string) => {
       setScope("selection");
       setPassage(nextPassage);
+      if (initialQuestion !== undefined) {
+        setQuestion(initialQuestion);
+      }
       setTurns([]);
       setConversationId(null);
       setError(null);

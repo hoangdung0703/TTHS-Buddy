@@ -30,6 +30,7 @@ import type {
   Note,
   NoteAiHistory,
   NoteAnalysis,
+  NoteCheckResponse,
   NoteListResponse,
   NotePatchRequest,
   NoteQuizDetail,
@@ -59,7 +60,7 @@ import type {
   WeakTopic
 } from "@/lib/types";
 import { ApiError } from "@/lib/apiError";
-import { isNoteQuizEnabled } from "@/lib/noteQuiz";
+import { createNotesFeaturesCache, type NotesConfigProbeOutcome } from "@/lib/noteCheck";
 import { createTrialFeatureCache, type TrialFeatureStatus, type TrialFeatureUser } from "@/lib/trialFeatureCache";
 import { parseTrialErrorBody, type ParsedTrialError } from "@/lib/trialRules";
 import { getSupabaseClient } from "@/lib/supabaseClient";
@@ -445,21 +446,33 @@ export async function getNote(noteId: string): Promise<Note> {
 }
 
 // Chương list, feature flags and limits. Rejects on a pre-v2 backend (no such route); the page then
-// falls back to the v1 behaviour. Also feeds the per-user note_quiz feature cache so navigating
-// between /notes and /quiz does not re-probe unnecessarily.
+// falls back to the v1 behaviour. Also feeds the shared per-user notes feature cache (note_quiz +
+// note_check) so navigating between /notes and /quiz does not re-probe unnecessarily.
 export async function getNotesConfig(): Promise<NotesConfig> {
   listenToAuthChanges();
   const user = await currentTrialUser();
   try {
     const config = await apiFetch<NotesConfig>("/api/notes/config");
-    noteQuizFeature.remember(isNoteQuizEnabled(config) ? "enabled" : "disabled", user?.id ?? null);
+    notesFeatures.rememberConfig(config, user?.id ?? null);
     return config;
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
-      noteQuizFeature.remember("disabled", user?.id ?? null);
+      notesFeatures.rememberLegacy(user?.id ?? null);
     }
     throw error;
   }
+}
+
+// B7: Contradiction check against cited BLTTHS/BLHS articles (docs/vo-ghi/API-CONTRACT.md 11).
+// GET reads cached status (0 LLM, no quota deduction); POST runs the check when the student clicks.
+export async function getNoteCheck(noteId: string): Promise<NoteCheckResponse> {
+  return apiFetch<NoteCheckResponse>(`/api/notes/${encodeURIComponent(noteId)}/check`);
+}
+
+export async function runNoteCheck(noteId: string): Promise<NoteCheckResponse> {
+  return apiFetch<NoteCheckResponse>(`/api/notes/${encodeURIComponent(noteId)}/check`, {
+    method: "POST"
+  });
 }
 
 // B8-1: Practice quizzes generated from study notes (docs/vo-ghi/API-CONTRACT.md 10).
@@ -656,9 +669,10 @@ async function trialRequest(path: string, init: RequestInit = {}): Promise<Respo
 export type { TrialFeatureStatus };
 
 const trialFeature = createTrialFeatureCache({ currentUser: currentTrialUser, probe: headTrialFeature });
-// Per-user cache for features.note_quiz (docs/vo-ghi/API-CONTRACT.md 10), keyed by Supabase user_id
-// so switching accounts without reload never leaks another user's allowlist/flag state.
-const noteQuizFeature = createTrialFeatureCache({ currentUser: currentTrialUser, probe: probeNoteQuizConfig });
+// Shared per-user cache for features.note_quiz (B8-1) and features.note_check (B7) from a single
+// GET /api/notes/config per user_id so switching accounts without reload never leaks flag state
+// and probing both flags never fires duplicate /api/notes/config requests.
+const notesFeatures = createNotesFeaturesCache({ currentUser: currentTrialUser, fetchConfig: probeNotesConfig });
 let listeningToAuth = false;
 
 // Sign-in, sign-out and account switches happen without a page reload: drop the previous user's
@@ -670,8 +684,8 @@ function listenToAuthChanges(): void {
   listeningToAuth = true;
   getSupabaseClient().auth.onAuthStateChange((_event, session) => {
     const userId = session?.user.id ?? null;
-    if (userId !== noteQuizFeature.getUserId()) {
-      noteQuizFeature.setUser(userId);
+    if (userId !== notesFeatures.getUserId()) {
+      notesFeatures.setUser(userId);
     }
     if (userId === trialFeature.getUserId()) {
       return;
@@ -699,32 +713,46 @@ export function probeTrialFeature(): Promise<TrialFeatureStatus> {
 }
 
 export function getNoteQuizFeatureStatus(): TrialFeatureStatus {
-  return noteQuizFeature.getStatus();
+  return notesFeatures.getStatus("note_quiz");
 }
 
 export function subscribeNoteQuizFeature(listener: (status: TrialFeatureStatus) => void): () => void {
   listenToAuthChanges();
-  return noteQuizFeature.subscribe(listener);
+  return notesFeatures.subscribe("note_quiz", listener);
 }
 
 export function probeNoteQuizFeature(): Promise<TrialFeatureStatus> {
   listenToAuthChanges();
-  return noteQuizFeature.probe();
+  return notesFeatures.probe("note_quiz");
 }
 
-async function probeNoteQuizConfig(token: string): Promise<TrialFeatureStatus> {
+export function getNoteCheckFeatureStatus(): TrialFeatureStatus {
+  return notesFeatures.getStatus("note_check");
+}
+
+export function subscribeNoteCheckFeature(listener: (status: TrialFeatureStatus) => void): () => void {
+  listenToAuthChanges();
+  return notesFeatures.subscribe("note_check", listener);
+}
+
+export function probeNoteCheckFeature(): Promise<TrialFeatureStatus> {
+  listenToAuthChanges();
+  return notesFeatures.probe("note_check");
+}
+
+async function probeNotesConfig(token: string): Promise<NotesConfigProbeOutcome> {
   const response = await fetch(`${getApiBaseUrl()}/api/notes/config`, {
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }
   });
   if (response.ok) {
     const config = (await response.json()) as NotesConfig;
-    return isNoteQuizEnabled(config) ? "enabled" : "disabled";
+    return { kind: "config", config };
   }
-  // Pre-v2 backend without /api/notes/config: treat note_quiz as disabled for this user.
+  // Pre-v2 backend without /api/notes/config: treat note_quiz and note_check as disabled for this user.
   if (response.status === 404 || response.status === 405) {
-    return "disabled";
+    return { kind: "legacy" };
   }
-  return "unknown";
+  return { kind: "error" };
 }
 
 async function headTrialFeature(token: string): Promise<TrialFeatureStatus> {

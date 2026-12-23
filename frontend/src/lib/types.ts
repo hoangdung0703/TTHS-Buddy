@@ -266,7 +266,13 @@ export interface NoteChapter {
 // GET /api/notes/config.
 export interface NotesConfig {
   chapters: NoteChapter[];
-  features: { chapters: boolean; note_fields: boolean; ai_history: boolean; note_quiz?: boolean };
+  features: {
+    chapters: boolean;
+    note_fields: boolean;
+    ai_history: boolean;
+    note_quiz?: boolean;
+    note_check?: boolean;
+  };
   limits: { content_max_chars: number; passage_max_chars: number; note_ask_max_chars: number; list_page_max: number };
 }
 
@@ -339,6 +345,37 @@ export interface NoteQuizSubmitResponse {
   total: number;
   results: NoteQuizResult[];
   saved?: boolean;
+}
+
+// B7: Note contradiction check against BLTTHS/BLHS law (docs/vo-ghi/API-CONTRACT.md 11).
+export type NoteCheckStatus = "fresh" | "stale" | "none";
+
+export type NoteCheckFlagCategory =
+  | "number_or_deadline"
+  | "authority_or_actor"
+  | "condition_or_scope"
+  | "legal_rule"
+  | string;
+
+export interface NoteCheckFlag {
+  source_document: "BLTTHS" | "BLHS";
+  dieu_number: string;
+  note_excerpt: string;
+  law_quote: string;
+  category: NoteCheckFlagCategory;
+  confidence: "high";
+  brief_reason: string;
+}
+
+export interface NoteCheckResponse {
+  status: NoteCheckStatus;
+  cached: boolean | null;
+  note_id: string;
+  content_hash: string;
+  prompt_version: string;
+  checked_at: string | null;
+  cited_articles: NoteCitedArticle[];
+  flags: NoteCheckFlag[];
 }
 
 // ============================================================================
