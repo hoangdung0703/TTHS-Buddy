@@ -1367,6 +1367,6 @@ Cập nhật trạng thái dự án sau đợt Polish & B7 (2026-12-23, mốc `m
 
 **5. Các hạng mục chưa hoàn tất (giữ nguyên trạng thái mở):**
 - **Chưa chạy đợt UAT với sinh viên thật** (chưa có dữ liệu sử dụng thực tế từ người dùng thật).
-- **Chưa gắn đơn giá thực tế từ Google AI Studio** vào `llm_usage_summary.py` (các ước tính tiền hiện vẫn dựa trên đơn giá tham chiếu `$0,20/1M`).
+- ~~Chưa gắn đơn giá thực tế từ Google AI Studio vào `llm_usage_summary.py`~~ — đã gắn bảng giá Google AI Studio (Paid Tier Standard, 2026-12-23), `--pricing-file`, và `--by-day` vào `backend/evaluation/llm_usage_summary.py`.
 - **Chưa rà `backend/evaluation/hyde_diagnostic_set.json` và chưa chạy `git filter-repo`** xóa `ingestion/question_bank.json` khỏi lịch sử git trước khi mở repo public / cấp quyền người ngoài.
 - **Các hướng mở rộng chờ dữ liệu thật:** Rule 9 phương án E (gửi dần theo câu cho câu sạch) và Chat agent hóa.

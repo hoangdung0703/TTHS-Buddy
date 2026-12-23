@@ -26,7 +26,16 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.core import request_telemetry as telemetry
 from app.services import gemini_client, llm_usage_service, trial_metrics
 from app.services.trial_metrics import CallRecord
-from evaluation.llm_usage_summary import aggregate_usage_rows, format_summary
+from evaluation.llm_usage_summary import (
+    DEFAULT_LLM_PRICING_PER_1M_USD,
+    aggregate_usage_rows,
+    estimate_by_model_cost_usd,
+    estimate_embed_rough_usd,
+    estimate_model_cost_usd,
+    format_summary,
+    load_pricing_file,
+    parse_args,
+)
 
 
 def _make_settings(**overrides):
@@ -534,6 +543,254 @@ class UsageSummaryTests(unittest.TestCase):
         self.assertIn("[by_model]", rendered)
         self.assertIn("[trial_per_session]", rendered)
         self.assertIn("sessions=2", rendered)
+
+    def test_pricing_math_uncached_cached_output_thinking_exact(self):
+        # gemini-3.1-flash-lite: input=0.25, cached_input=0.025, output=1.50, thinking=1.50
+        # prompt=1_000_000 (cached=200_000 -> uncached=800_000), output=100_000, thinking=50_000
+        # => (800k*0.25 + 200k*0.025 + 100k*1.50 + 50k*1.50) / 1M
+        # => 0.20 + 0.005 + 0.15 + 0.075 = 0.4300 USD
+        flash_stats = {
+            "calls": 2,
+            "prompt_tokens": 1_000_000,
+            "cached_tokens": 200_000,
+            "output_tokens": 100_000,
+            "thinking_tokens": 50_000,
+        }
+        flash_usd = estimate_model_cost_usd(flash_stats, DEFAULT_LLM_PRICING_PER_1M_USD["gemini-3.1-flash-lite"])
+        self.assertAlmostEqual(flash_usd, 0.43, places=9)
+
+        # gemini-3.1-pro-preview: input=2.00, cached_input=0.20, output=12.00, thinking=12.00
+        # prompt=500_000 (cached=100_000 -> uncached=400_000), output=50_000, thinking=25_000
+        # => (400k*2.00 + 100k*0.20 + 50k*12.00 + 25k*12.00) / 1M
+        # => 0.80 + 0.02 + 0.60 + 0.30 = 1.7200 USD
+        pro_stats = {
+            "calls": 1,
+            "prompt_tokens": 500_000,
+            "cached_tokens": 100_000,
+            "output_tokens": 50_000,
+            "thinking_tokens": 25_000,
+        }
+        pro_usd = estimate_model_cost_usd(pro_stats, DEFAULT_LLM_PRICING_PER_1M_USD["gemini-3.1-pro-preview"])
+        self.assertAlmostEqual(pro_usd, 1.72, places=9)
+
+        # Normalization of optional "models/" prefix works without treating as unknown
+        combined = estimate_by_model_cost_usd({
+            "models/gemini-3.1-flash-lite": flash_stats,
+            "gemini-3.1-pro-preview": pro_stats,
+        })
+        self.assertFalse(combined["partial"])
+        self.assertEqual(combined["unpriced_models"], [])
+        self.assertAlmostEqual(combined["est_usd"], 2.15, places=9)
+
+    def test_multi_model_request_and_unpriced_warning(self):
+        rows = [
+            {
+                "source": "chat",
+                "path": "buffer",
+                "outcome": "ok",
+                "trial_session_id": None,
+                "llm_calls": 3,
+                "embed_calls": 2,
+                "embed_chars": 3000,  # ~1000 tokens @ $0.15/1M = $0.00015 (excluded from LLM est_usd)
+                "prompt_tokens": 1_500_000,
+                "output_tokens": 150_000,
+                "thinking_tokens": 75_000,
+                "cached_tokens": 300_000,
+                "by_model": {
+                    "gemini-3.1-flash-lite": {
+                        "calls": 2,
+                        "prompt_tokens": 1_000_000,
+                        "cached_tokens": 200_000,
+                        "output_tokens": 100_000,
+                        "thinking_tokens": 50_000,
+                    },
+                    "gemini-3.1-pro-preview": {
+                        "calls": 1,
+                        "prompt_tokens": 500_000,
+                        "cached_tokens": 100_000,
+                        "output_tokens": 50_000,
+                        "thinking_tokens": 25_000,
+                    },
+                },
+            },
+            {
+                "source": "notes",
+                "path": "notes_check",
+                "outcome": "ok",
+                "trial_session_id": None,
+                "llm_calls": 1,
+                "embed_calls": 0,
+                "embed_chars": 0,
+                "prompt_tokens": 4000,
+                "output_tokens": 500,
+                "thinking_tokens": 200,
+                "cached_tokens": 1000,
+                "by_model": {
+                    "gemini-future-unknown": {
+                        "calls": 1,
+                        "prompt_tokens": 4000,
+                        "cached_tokens": 1000,
+                        "output_tokens": 500,
+                        "thinking_tokens": 200,
+                    }
+                },
+            },
+        ]
+        summary = aggregate_usage_rows(rows)
+        # LLM est_usd is ONLY from the priced models (2.15), NOT embedding and NOT silently 0 without partial
+        self.assertAlmostEqual(summary["totals"]["est_usd"], 2.15, places=9)
+        self.assertTrue(summary["totals"]["partial"])
+        self.assertEqual(summary["totals"]["unpriced_models"], ["gemini-future-unknown"])
+        self.assertEqual(summary["totals"]["unpriced_calls"], 1)
+        self.assertEqual(summary["totals"]["unpriced_tokens"], 4700)
+        # Chat source has no unknown model -> partial=False; notes has unknown -> partial=True
+        self.assertFalse(summary["by_source"]["chat"]["partial"])
+        self.assertAlmostEqual(summary["by_source"]["chat"]["est_usd"], 2.15, places=9)
+        self.assertTrue(summary["by_source"]["notes"]["partial"])
+        self.assertIsNone(summary["by_model"]["gemini-future-unknown"]["est_usd"])
+        self.assertFalse(summary["by_model"]["gemini-future-unknown"]["priced"])
+        # Embedding rough estimate is separate and excluded from LLM est_usd
+        self.assertAlmostEqual(summary["embed_rough_usd"], estimate_embed_rough_usd(3000), places=9)
+        self.assertAlmostEqual(summary["embed_rough_usd"], 0.00015, places=9)
+
+        rendered = format_summary(summary, header="since all time: 2 rows")
+        self.assertIn("est_usd=$2.1500 (partial)", rendered)
+        self.assertIn("embed_rough_usd=~$0.0001 (approx ~3 chars/token @ $0.15/1M, excluded from LLM est_usd)", rendered)
+        self.assertIn("gemini-future-unknown:", rendered)
+        self.assertIn("est_usd=N/A (unpriced)", rendered)
+        self.assertIn("[WARNING] Missing pricing for models: gemini-future-unknown", rendered)
+
+    def test_pricing_file_override_and_validation(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            good_path = Path(tmpdir) / "pricing.json"
+            good_path.write_text(
+                json.dumps({
+                    "gemini-3.1-flash-lite": {
+                        "input": 0.50,
+                        "cached_input": 0.05,
+                        "output": 2.00,
+                        "thinking": 2.00,
+                    },
+                    "gemini-custom-test": {
+                        "input": 1.00,
+                        "cached_input": 0.10,
+                        "output": 4.00,
+                        "thinking": 4.00,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            merged = load_pricing_file(good_path)
+            self.assertEqual(merged["gemini-3.1-flash-lite"]["input"], 0.50)
+            self.assertEqual(merged["gemini-custom-test"]["output"], 4.00)
+            # Untouched default remains available
+            self.assertEqual(merged["gemini-3.1-pro-preview"]["input"], 2.00)
+
+            res = estimate_by_model_cost_usd(
+                {
+                    "gemini-custom-test": {
+                        "calls": 1,
+                        "prompt_tokens": 1_000_000,
+                        "cached_tokens": 0,
+                        "output_tokens": 250_000,
+                        "thinking_tokens": 0,
+                    }
+                },
+                pricing=merged,
+            )
+            self.assertFalse(res["partial"])
+            self.assertAlmostEqual(res["est_usd"], 2.0, places=9)
+
+            bad_json = Path(tmpdir) / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_pricing_file(bad_json)
+
+            bad_negative = Path(tmpdir) / "neg.json"
+            bad_negative.write_text(
+                json.dumps({"m": {"input": -1, "cached_input": 0, "output": 1, "thinking": 1}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_pricing_file(bad_negative)
+
+            bad_missing_key = Path(tmpdir) / "missing.json"
+            bad_missing_key.write_text(json.dumps({"m": {"input": 1, "output": 2}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_pricing_file(bad_missing_key)
+
+    def test_by_day_vietnam_timezone_boundary(self):
+        # 2026-12-22T16:59:59Z -> 2026-12-22 23:59:59+07:00 (2026-12-22)
+        # 2026-12-22T17:00:00Z -> 2026-12-23 00:00:00+07:00 (2026-12-23)
+        rows = [
+            {
+                "created_at": "2026-12-22T16:59:59Z",
+                "source": "chat",
+                "path": "buffer",
+                "outcome": "ok",
+                "trial_session_id": None,
+                "llm_calls": 1,
+                "embed_calls": 0,
+                "embed_chars": 0,
+                "prompt_tokens": 100_000,
+                "output_tokens": 10_000,
+                "thinking_tokens": 0,
+                "cached_tokens": 0,
+                "by_model": {
+                    "gemini-3.1-flash-lite": {
+                        "calls": 1,
+                        "prompt_tokens": 100_000,
+                        "output_tokens": 10_000,
+                        "thinking_tokens": 0,
+                        "cached_tokens": 0,
+                    }
+                },
+            },
+            {
+                "created_at": "2026-12-22T17:00:00+00:00",
+                "source": "notes",
+                "path": "notes_check",
+                "outcome": "ok",
+                "trial_session_id": None,
+                "llm_calls": 1,
+                "embed_calls": 0,
+                "embed_chars": 0,
+                "prompt_tokens": 200_000,
+                "output_tokens": 20_000,
+                "thinking_tokens": 0,
+                "cached_tokens": 0,
+                "by_model": {
+                    "gemini-3.1-flash-lite": {
+                        "calls": 1,
+                        "prompt_tokens": 200_000,
+                        "output_tokens": 20_000,
+                        "thinking_tokens": 0,
+                        "cached_tokens": 0,
+                    }
+                },
+            },
+        ]
+        summary = aggregate_usage_rows(rows, by_day=True)
+        self.assertEqual(list(summary["by_day"].keys()), ["2026-12-22", "2026-12-23"])
+        self.assertEqual(summary["by_day"]["2026-12-22"]["requests"], 1)
+        self.assertEqual(summary["by_day"]["2026-12-23"]["requests"], 1)
+        # 100k*0.25 + 10k*1.50 = 40k / 1M = $0.04
+        self.assertAlmostEqual(summary["by_day"]["2026-12-22"]["est_usd"], 0.04, places=9)
+        # 200k*0.25 + 20k*1.50 = 80k / 1M = $0.08
+        self.assertAlmostEqual(summary["by_day"]["2026-12-23"]["est_usd"], 0.08, places=9)
+
+        rendered = format_summary(summary, header="since all time: 2 rows")
+        self.assertIn("[by_day] (Asia/Ho_Chi_Minh)", rendered)
+        self.assertIn("2026-12-22:", rendered)
+        self.assertIn("2026-12-23:", rendered)
+
+        args = parse_args(["--include-test", "--by-day", "--pricing-file", "p.json", "2026-12-22T00:00:00+00:00"])
+        self.assertTrue(args.include_test)
+        self.assertTrue(args.by_day)
+        self.assertEqual(args.pricing_file, "p.json")
+        self.assertEqual(args.since, "2026-12-22T00:00:00+00:00")
 
 
 try:
