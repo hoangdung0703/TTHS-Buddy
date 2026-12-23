@@ -1328,3 +1328,45 @@ Test unit: `cd backend && ../.venv/bin/python -m unittest discover -s tests` (c�
 ở máy local; thiếu file thì các test dùng văn bản luật tự skip). Spike: `backend/evaluation/run_trial_spike.py`.
 Kết quả kiểm corpus: BLHS hợp nhất 2025 đủ 426/426 Điều; BLTTHS Chương XX–XXI (Điều 250–329) đủ.
 Guard Rule 9 của phiên tòa kiểm theo cặp (Điều, văn bản) (`trial_rule9.py`). Guard của Chat và Vở ghi giữ nguyên.
+
+---
+
+Cập nhật trạng thái dự án sau đợt Polish & B7 (2026-12-23, mốc `main` `9181936`)
+
+**1. Chuỗi mốc đã lên `main`:**
+- **Telemetry token** (`b26ffdc`, migration `0016`): ghi nhận số token vào/ra/thinking của các lời gọi LLM vào `llm_usage_events` (chỉ số liệu, không nội dung).
+- **B8-1 Trắc nghiệm từ ghi chú** (`df7d9d8`, migration `0017`): sinh trắc nghiệm 4 lựa chọn từ các Điều BLTTHS/BLHS trong ghi chú (`NOTE_QUIZ_ENABLED`), tách biệt hoàn toàn khỏi ngân hàng đề chính.
+- **Đợt Polish 0 Gemini** (`2fc8c26`, migration `0018`): hoàn thiện hàng loạt hạng mục backend/frontend không phát sinh lời gọi Gemini, gồm Google OAuth `/auth/callback`, ghim/sắp xếp ghi chú, ô phạt tiền bổ sung Chủ tọa, và tinh chỉnh bố cục/responsive.
+- **B7 Phát hiện ghi chú mâu thuẫn với luật** (`9181936`, migration `0019`, env `NOTE_CHECK_ENABLED`): kiểm tra ghi chú khi người dùng bấm nút, cache theo `(content_hash, prompt_version)`, chỉ gắn cờ gợi ý đối chiếu (`confidence: "high"`) qua guard fail-closed.
+
+**2. Số đo thực tế B7 (Pha 2B, commit `73d3a2b`, 40 ghi chú × n=5 = 200 lượt):**
+- **FPR (bắt oan):** `0/100` (0,0% trên 50 lượt `correct` + 50 lượt `trap_correct`).
+- **Recall:** `100/100` (100,0% khớp đúng `expected_articles`).
+- **Rule 9:** `0/135`.
+- **Độ đồng nhất:** `40/40` (5/5).
+- **Chi phí & độ trễ:** trung bình `3.508` token/lượt (~`$0,0007`/lượt ở đơn giá ước tính `$0,20/1M`), độ trễ trung vị `2,47s`.
+
+**3. Mốc kiểm thử tự động đã xác minh tại `9181936`:**
+- Backend unittest: `486/486`
+- `test_log_privacy`: `5/5`
+- Ingestion `test_registry_templates`: `2/2`
+- Frontend unit: `97/97`
+- `tsc` / ESLint: `0` lỗi
+- Playwright e2e: `670/670`
+
+**4. Các mục nợ kỹ thuật đã đóng trong đợt Polish & B7:**
+- Ô phạt tiền bổ sung Chủ tọa (`additional_fine`) ở backend và frontend.
+- Đồng bộ đọc số tiền dạng chữ số + đơn vị (`"15 triệu đồng"`) trên các thành phần phiên tòa.
+- Đối chiếu và chỉnh 11 câu nhắc ghi chép của vai Thư ký (`CLERK_PROMPTS_REVIEWED = True`).
+- Vở ghi: wording theo `scope="note"`, trần 50 mục lịch sử hỏi AI mỗi ghi chú, autosave 2s, lọc lại danh sách sau lưu, ghim/sắp xếp (migration `0018`), TopBar 390px.
+- Google OAuth `/auth/callback`.
+- Chat `AbortSignal` (hủy luồng khi dừng/rời phiên).
+- Bố cục phiên tòa ở viewport `1280×600` và biên bản ở `390×844`.
+- Dọn `legal_basis` cũ (`["307", "317"]`) trong `frontend/tests/e2e/fixtures.mjs`.
+- Hoàn thiện và đưa tính năng B7 lên `main`.
+
+**5. Các hạng mục chưa hoàn tất (giữ nguyên trạng thái mở):**
+- **Chưa chạy đợt UAT với sinh viên thật** (chưa có dữ liệu sử dụng thực tế từ người dùng thật).
+- **Chưa gắn đơn giá thực tế từ Google AI Studio** vào `llm_usage_summary.py` (các ước tính tiền hiện vẫn dựa trên đơn giá tham chiếu `$0,20/1M`).
+- **Chưa rà `backend/evaluation/hyde_diagnostic_set.json` và chưa chạy `git filter-repo`** xóa `ingestion/question_bank.json` khỏi lịch sử git trước khi mở repo public / cấp quyền người ngoài.
+- **Các hướng mở rộng chờ dữ liệu thật:** Rule 9 phương án E (gửi dần theo câu cho câu sạch) và Chat agent hóa.

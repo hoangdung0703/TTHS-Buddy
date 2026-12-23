@@ -3,7 +3,8 @@
 Ngày: 2026-12-02. Nhánh: `rule9-stream-design` (từ `origin/main` 3ff79d3).
 
 **Trạng thái:** pha 1 (Mục 1-5) là đo và thiết kế, không đổi code. Pha 2 đã triển khai phương án D
-với các quyết định của người dùng; xem Mục 6. Mục 6 ghi đè Mục 1-5 khi mâu thuẫn. Chưa merge, chưa deploy.
+với các quyết định của người dùng (xem Mục 6; Mục 6 ghi đè Mục 1-5 khi mâu thuẫn) và đã merge lên `main`.
+Phương án E (gửi dần theo câu cho câu sạch) giữ nguyên là hướng mở rộng chờ dữ liệu người dùng thật.
 
 Mục tiêu: không câu trả lời nào dẫn sai điều luật đến tay người học mà không bị chặn hoặc đánh dấu rõ.
 

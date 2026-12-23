@@ -1078,7 +1078,7 @@ Theo số câu hỏi ở 11.7:
 
 **Đo (Gemini thật, 29 lời gọi, ước tính 32–40, trần 50; script `backend/evaluation/run_trial_thu_ky_e2e.py`, offline, không tài khoản test):** 2/2 phiên đủ 11 bước (seed 9301 Điều 173, 9302 Điều 134); mỗi phiên 1 lời gọi tạo vụ + 13–14 lời gọi trong phiên; 0 lời gọi tóm tắt biên bản; ~339K token vào, ~21K ra, ~10K thinking cho cả 2 phiên. Độ trễ một lời gọi trong phiên: trung vị 2,9s, p90 4,8s. 0 lần bị guard loại, 0 lần tạm nghỉ, 0 cờ đo `speaks_for_student`. Người dùng giả (script): báo cáo bước 1 dài 297/349 ký tự; IV.2 3.789/3.747, IV.3 1.489/806 ký tự (chép câu đầu mỗi lời); 0 lưu ý trên văn bản chép đúng (không có lưu ý oan). Biên bản 2/2 đủ I–IV, IV.2/IV.3 `content: "user"`.
 
-**Còn chờ:** nhóm luật duyệt 11 câu nhắc ghi chép và các câu "Lưu ý"; xác nhận giả định 1–2; giao diện Thư ký (chặng sau, theo 11.3.7 và API-CONTRACT 5.2, 3.8–3.10).
+**Còn chờ:** ~~nhóm luật duyệt 11 câu nhắc ghi chép~~ (đã đối chiếu & chỉnh, `CLERK_PROMPTS_REVIEWED = True` ở đợt Polish `2fc8c26`, xem 11.17); duyệt các câu "Lưu ý"; xác nhận giả định 1–2; ~~giao diện Thư ký~~ (đã lên `main`).
 
 ### 11.13 Chặng R3 — vai Bị cáo (backend), 30/10/2026
 
@@ -1289,4 +1289,16 @@ Bảng ca offline: 52 ca (thêm 3 ca phạt tiền bổ sung hợp lệ ở 171,
 | Điều 171 khoản 1 (7403) | 1 + 14 | 174.545 / 8.046 / 3.770 | 0 | 0 | 0 | tù 9 tháng qua Điều 54 (khung nhẹ nhất), án treo |
 | Điều 173 khoản 2 (7404) | 1 + 14 | 174.169 / 7.753 / 2.361 | 0 | `release_needed` 1 | 0 | tù 24 tháng, án treo |
 
-Không lần guard loại nào nên không có ca đúng/oan để phân loại. Backend giả của e2e frontend (`frontend/tests/e2e/fixtures.mjs`) vẫn dùng ví dụ legal_basis cũ (`["307", "317"]`): làm sau, cùng lúc với frontend.
+Không lần guard loại nào nên không có ca đúng/oan để phân loại. ~~Backend giả của e2e frontend (`frontend/tests/e2e/fixtures.mjs`) vẫn dùng ví dụ legal_basis cũ (`["307", "317"]`): làm sau, cùng lúc với frontend.~~ (Đã dọn ở đợt Polish `2fc8c26`, xem 11.17.)
+
+### 11.17 Cập nhật sau đợt Polish & B7 (2026-12-23, mốc `main` `2fc8c26` / `9181936`)
+
+Các mục nợ của Phiên tòa giả định đã đóng trong đợt Polish 0 Gemini (`2fc8c26`):
+- **Phạt tiền bổ sung cho Chủ tọa (`additional_fine`):** đã mở ô nhập phạt tiền bổ sung ở form quyết định Chủ tọa (đóng phần "để sau" ở 11.16.5) và đồng bộ metadata backend/frontend.
+- **Money parser (`"15 triệu đồng"`):** đã đồng bộ đọc số tiền dạng chữ số + đơn vị giữa các thành phần phiên tòa.
+- **11 câu nhắc ghi chép của Thư ký:** đã đối chiếu và chỉnh câu chữ, bật `CLERK_PROMPTS_REVIEWED = True` (đóng phần chờ ở 11.12).
+- **Bố cục & kiểm thử frontend:** chỉnh bố cục màn hình phiên tòa ở `1280×600` và biên bản ở `390×844`; dọn `legal_basis` cũ (`["307", "317"]`) trong `frontend/tests/e2e/fixtures.mjs`.
+
+**Mốc kiểm thử tự động toàn repo đã xác minh tại `9181936`:** Backend unittest `486/486`, `test_log_privacy` `5/5`, ingestion `test_registry_templates` `2/2`, Frontend unit `97/97`, `tsc`/ESLint `0` lỗi, Playwright e2e `670/670`.
+
+**Chưa hoàn tất:** chưa chạy đợt UAT với sinh viên thật (chưa có dữ liệu sử dụng thực tế); các câu chữ/mẫu thủ tục còn lại vẫn chờ rà soát thêm khi có phản hồi UAT.

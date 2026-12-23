@@ -67,3 +67,24 @@ Rủi ro:
 2. **B7:** bộ đánh giá ~40 ghi chú tự viết từ BLTTHS. 20 ghi chú đúng: diễn đạt lại, lược chữ, cộng thời hạn, ghi thiếu. 20 ghi chú sai tinh tế: lấy từ các ca đã đo trong `requirements.md`. Chạy n=5 mỗi ca: ~200 lời gọi × ~8,7K ≈ 1,7M token ≈ **$0,35**. Ngưỡng bật: bắt oan ≤ 2% (≤ 2/100 lượt trên ghi chú đúng), bắt được ≥ 90%.
 3. **B8:** 20 ghi chú × 3 lần ⇒ 60 lời gọi ≈ 0,7M token ≈ **$0,14**. Kiểm tự động: đáp án đúng phải có câu căn cứ trong Điều được dẫn (đối chiếu chuỗi với `chunks.json`), Rule 9 qua 100%. Nhóm luật duyệt tay 100 câu: ngưỡng ≤ 2% đáp án sai.
 4. Cả hai: bật sau cờ môi trường, đặt trần mỗi người mỗi ngày (B7: 30 lần, B8: 5 lần), như hạn mức của Phiên tòa. Theo skill `gemini-live-run`: có trần, gặp 402/429 thì dừng.
+
+## 6. Cập nhật thực tế sau triển khai (2026-12-23, mốc `main` `9181936`)
+
+Các phần 1–5 phía trên giữ nguyên làm mốc ước tính ban đầu trước triển khai. Trạng thái thực tế đã lên `main`:
+
+- **Telemetry token (`b26ffdc`, migration `0016`):** đã ghi nhận số token (vào, ra, thinking) cho các luồng LLM trong `llm_usage_events`. Đơn giá thực tế từ Google AI Studio **chưa** được gắn vào `llm_usage_summary.py`, nên mức `$0,20/1M` vẫn là đơn giá ước tính.
+- **B8-1 Trắc nghiệm từ ghi chú (`df7d9d8`, migration `0017`):** đã triển khai theo đề xuất 1 (1 lời gọi từ các Điều trong `cited_articles`, kiểm guard MCQ + `evidence_quote` + Rule 9 theo cặp), bật sau cờ `NOTE_QUIZ_ENABLED`.
+- **B7 Phát hiện ghi chú mâu thuẫn (`9181936`, migration `0019`):** đã triển khai theo cách C (chạy khi người dùng bấm nút, cache theo `(content_hash, prompt_version)`, chỉ trả cờ gợi ý đối chiếu `confidence: "high"`), bật sau cờ `NOTE_CHECK_ENABLED`.
+
+**Đối chiếu ước tính với số đo thực tế B7 (Pha 2B, commit `73d3a2b`, 40 ghi chú × n=5 = 200 lượt):**
+
+| Chỉ số | Ước tính / Ngưỡng bật (Mục 3 & 5) | Thực tế đo được (Pha 2B, `73d3a2b`) |
+|---|---|---|
+| FPR (bắt oan trên ghi chú đúng) | ≤ 2% (≤ 2/100) | **0/100 (0,0%)** trên 50 lượt `correct` + 50 lượt `trap_correct` |
+| Recall | ≥ 90% | **100/100 (100,0%)** khớp đúng `expected_articles` |
+| Rule 9 | — | **0/135** |
+| Độ đồng nhất (5 lần lặp/ghi chú) | — | **40/40 (5/5)** |
+| Token trung bình / lượt | ~8.700 token (~`$0,0017`) | **3.508 token/lượt** (~`$0,0007`/lượt ở đơn giá ước tính `$0,20/1M`) |
+| Độ trễ trung vị | ~5 s | **2,47 s** |
+
+**Hạng mục còn mở:** chưa chạy đợt UAT với sinh viên thật (chưa có dữ liệu sử dụng thực tế) và chưa gắn đơn giá thực tế từ AI Studio vào `llm_usage_summary.py`.
