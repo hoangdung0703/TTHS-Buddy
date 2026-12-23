@@ -46,6 +46,7 @@ from app.services.note_check_service import (
     build_legal_context,
     check_note_contradictions,
     select_note_articles,
+    strip_pdf_artifacts,
 )
 from app.services.notes_catalog import NotesCatalog, build_catalog
 from app.services.trial_config import BLHS_DOCUMENT, BLTTHS_DOCUMENT
@@ -507,8 +508,8 @@ class _DryRunFakeModel:
         flags: list[dict[str, Any]] = []
         if matched_note and matched_note.group == "wrong_law" and matched_note.expected_articles:
             doc_short, dieu = matched_note.expected_articles[0]
-            pattern = rf"\[(?:Bộ luật Tố tụng hình sự|Bộ luật Hình sự|BLTTHS|BLHS)\]\s+Điều\s+{re.escape(dieu)}\.[^\n]*\n([^\n]+)"
-            art_match = re.search(pattern, user_prompt)
+            pattern = rf"\[(?:Bộ luật Tố tụng hình sự|Bộ luật Hình sự|BLTTHS|BLHS)\]\s+Điều\s+{re.escape(dieu)}\.[^\n]*\n+\s*([^\n]+)"
+            art_match = re.search(pattern, strip_pdf_artifacts(user_prompt))
             law_line = " ".join(art_match.group(1).split())[:100].strip() if art_match else ""
             excerpt = matched_note.content[:70].strip()
             if len(law_line) >= 20 and len(excerpt) >= 10:
@@ -524,7 +525,7 @@ class _DryRunFakeModel:
                 })
 
         return GeminiJsonResult(
-            text=json.dumps({"flags": flags}, ensure_ascii=False),
+            text=json.dumps({"analysis": "[Dry-run] Đã đối chiếu ghi chú với văn bản luật.", "flags": flags}, ensure_ascii=False),
             model="dry-run-fake",
             latency_seconds=0.001,
             prompt_tokens=0,
@@ -606,6 +607,8 @@ def _write_review_markdown(
             f"Dropped: {len(rec['dropped_flags'])} | Attempts: {rec['attempts']} | "
             f"Tokens (in/out/think): {rec['prompt_tokens']}/{rec['output_tokens']}/{rec['thinking_tokens']}"
         )
+        if rec.get("analysis"):
+            lines.append(f"- Analysis: {rec['analysis']}")
         for label, bucket in (("HIGH", rec["flags"]), ("MEDIUM", rec["medium_flags"])):
             for f in bucket:
                 lines.append(
@@ -615,7 +618,8 @@ def _write_review_markdown(
         for d in rec["dropped_flags"]:
             lines.append(
                 f"  - [DROPPED] {d.get('source_document')} Điều {d.get('dieu_number')} "
-                f"({d.get('confidence')}): reasons={d.get('reasons')}"
+                f"({d.get('confidence')}): reasons={d.get('reasons')} | "
+                f"excerpt=`{d.get('note_excerpt', '')}` | quote=`{d.get('law_quote', '')}`"
             )
         lines.append("")
     review_path.write_text("\n".join(lines), encoding="utf-8")
@@ -701,6 +705,7 @@ async def _run_eval(args: argparse.Namespace) -> int:
                     "selected_articles": selected,
                     "truncated_context": legal_context.truncated,
                     "attempts": res.attempts,
+                    "analysis": res.analysis,
                     "flags": res.flags,
                     "medium_flags": res.medium_flags,
                     "dropped_flags": res.dropped_flags,

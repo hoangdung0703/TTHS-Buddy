@@ -64,6 +64,18 @@ _VI_LOWER_CHARS = "".join(
     if chr(cp).isalpha() and chr(cp).islower()
 )
 _PDF_PAGE_NUMBER_LINE = re.compile(r"(?m)^[ \t]*\d{1,4}[ \t]*$")
+# Multi-line consolidated-law editorial footnotes embedded mid-sentence by PDF extraction
+# (e.g. "149 Cụm từ ... được thay thế ... có hiệu lực kể từ ngày 01 tháng 7 năm 2025.").
+# Bounded negative lookahead prevents crossing any real statutory clause ("1. ...") or article header.
+_PDF_EDITORIAL_FOOTNOTE_BLOCK = re.compile(
+    r"(?m)^[ \t]*\d{1,3}[ \t]+"
+    r"(?:Cụm từ|Khoản này|Điểm này|Điều này|Chương này|Mục này|Tên [^\n]{1,40}|Đoạn [^\n]{1,30}|Phần [^\n]{1,30}|Từ )"
+    r"(?:(?!\n[ \t]*(?:\d{1,2}\.[ \t]+|Điều\s+\d+)).){0,450}?"
+    r"(?:được\s+(?:sửa\s+đổi|bổ\s+sung|thay\s+thế|bãi\s+bỏ|bỏ)|bị\s+bãi\s+bỏ)"
+    r"(?:(?!\n[ \t]*(?:\d{1,2}\.[ \t]+|Điều\s+\d+)).){10,450}?"
+    r"có\s+hiệu\s+lực(?:\s+thi\s+hành)?\s+kể\s+từ\s+ngày\s+\d{1,2}\s+tháng\s+\d{1,2}\s+năm\s+\d{4}\.[ \t]*$",
+    flags=re.DOTALL,
+)
 _PDF_GLUED_FOOTNOTE = re.compile(
     rf"(?<![\w\-/])([{re.escape(_VI_LOWER_CHARS)}]{{2,}})(\d{{1,3}})(?![\w\-/])"
 )
@@ -127,12 +139,15 @@ def strip_pdf_artifacts(value: str) -> str:
     """Strips confirmed PDF extraction noise from statutory text before quote matching.
 
     Removes only:
-      1. Standalone page-number lines (digits + whitespace on their own line; preserves `1. ` clauses).
-      2. Footnote digits glued to the end of a >=2-char lowercase Vietnamese word (e.g. `cho44`,
+      1. Consolidated-law editorial footnote blocks (e.g. `149 Cụm từ ... có hiệu lực kể từ ngày ...`)
+         that PDF extraction inserts mid-sentence between lines of an article.
+      2. Standalone page-number lines (digits + whitespace on their own line; preserves `1. ` clauses).
+      3. Footnote digits glued to the end of a >=2-char lowercase Vietnamese word (e.g. `cho44`,
          `được45`, `quyền46`), while preserving uppercase codes (`QH15`, `22-HS`, `NĐ-CP`),
          standalone numbers (`03 ngày`, `36 tháng`, `Điều 118`), and 1-letter units (`m2`, `m3`).
     """
     text = unicodedata.normalize("NFC", value or "")
+    text = _PDF_EDITORIAL_FOOTNOTE_BLOCK.sub(" ", text)
     text = _PDF_PAGE_NUMBER_LINE.sub(" ", text)
     text = _PDF_GLUED_FOOTNOTE.sub(r"\1", text)
     return text

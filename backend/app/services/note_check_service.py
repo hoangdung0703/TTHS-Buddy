@@ -133,6 +133,7 @@ class NoteCheckResult:
     attempts: int = 1
     attempt_stats: list[CheckAttemptStats] = field(default_factory=list)
     truncated_context: bool = False
+    analysis: str = ""                    # internal self-check scratchpad (eval only; never exposed/stored)
 
 
 def compute_note_content_hash(note_text: str) -> str:
@@ -213,14 +214,15 @@ def validate_check_flag(
     return cleaned, []
 
 
-def _parse_flags_json(raw_text: str) -> tuple[list[Any], list[str]]:
+def _parse_flags_json(raw_text: str) -> tuple[list[Any], str, list[str]]:
     try:
         parsed = json.loads(raw_text)
     except ValueError:
-        return [], ["invalid_json"]
+        return [], "", ["invalid_json"]
     if not isinstance(parsed, dict) or not isinstance(parsed.get("flags"), list):
-        return [], ["invalid_schema"]
-    return parsed["flags"], []
+        return [], "", ["invalid_schema"]
+    analysis = str(parsed.get("analysis") or "").strip()
+    return parsed["flags"], analysis, []
 
 
 def _deduplicate_flags(valid_flags: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -250,6 +252,8 @@ def _deduplicate_flags(valid_flags: list[dict[str, Any]]) -> tuple[list[dict[str
                 "dieu_number": existing["dieu_number"],
                 "confidence": existing["confidence"],
                 "category": existing["category"],
+                "note_excerpt": existing["note_excerpt"],
+                "law_quote": existing["law_quote"],
             })
             best_by_key[key] = flag
         else:
@@ -259,6 +263,8 @@ def _deduplicate_flags(valid_flags: list[dict[str, Any]]) -> tuple[list[dict[str
                 "dieu_number": flag["dieu_number"],
                 "confidence": flag["confidence"],
                 "category": flag["category"],
+                "note_excerpt": flag["note_excerpt"],
+                "law_quote": flag["law_quote"],
             })
 
     return [best_by_key[k] for k in order], dropped_dupes
@@ -303,7 +309,7 @@ async def check_note_contradictions(
             thinking_level=CHECK_THINKING_LEVEL,
             temperature=CHECK_TEMPERATURE,
         )
-        raw_flags, parse_errors = _parse_flags_json(res.text)
+        raw_flags, analysis, parse_errors = _parse_flags_json(res.text)
         if parse_errors:
             last_parse_errors = parse_errors
             attempt_stats.append(CheckAttemptStats(
@@ -341,6 +347,10 @@ async def check_note_contradictions(
                     if isinstance(item, dict) else "",
                     "category": str(item.get("category") or "").strip()
                     if isinstance(item, dict) else "",
+                    "note_excerpt": str(item.get("note_excerpt") or "")
+                    if isinstance(item, dict) else "",
+                    "law_quote": str(item.get("law_quote") or "")
+                    if isinstance(item, dict) else "",
                 })
                 continue
             valid_flags.append(cleaned)
@@ -373,6 +383,7 @@ async def check_note_contradictions(
             attempts=attempt_num,
             attempt_stats=attempt_stats,
             truncated_context=legal_context.truncated,
+            analysis=analysis,
         )
 
     logger.warning(

@@ -35,6 +35,7 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.core import request_telemetry as telemetry
+from app.prompts.note_check_prompts import NOTE_CHECK_RESPONSE_SCHEMA
 from app.services import note_check_service, note_quiz_service
 from app.services.gemini_client import GeminiJsonResult
 from app.services.note_check_service import (
@@ -46,6 +47,7 @@ from app.services.note_check_service import (
     compute_note_content_hash,
     normalize_for_match,
     select_note_articles,
+    strip_pdf_artifacts,
     validate_check_flag,
 )
 from app.services.notes_catalog import build_catalog, catalog_cache, cited_articles
@@ -209,6 +211,67 @@ class GuardAndRetryUnitTests(unittest.TestCase):
         self.assertEqual(len(res.medium_flags), 1)
         self.assertEqual(len(res.dropped_flags), 1)
         self.assertEqual(res.dropped_flags[0]["reasons"], ["duplicate_flag"])
+
+    def test_schema_orders_analysis_before_flags(self):
+        props = list(NOTE_CHECK_RESPONSE_SCHEMA["properties"].keys())
+        self.assertEqual(props, ["analysis", "flags"])
+        self.assertEqual(NOTE_CHECK_RESPONSE_SCHEMA["propertyOrdering"], ["analysis", "flags"])
+        self.assertEqual(NOTE_CHECK_RESPONSE_SCHEMA["required"], ["analysis", "flags"])
+
+    def test_strip_pdf_artifacts_removes_editorial_footnote_block_and_preserves_real_clauses(self):
+        # Real excerpt structure from BLTTHS Điều 277 with embedded Luật 99/2025/QH15 footnote block.
+        dieu_277_with_footnote = (
+            "Điều 277. Thời hạn chuẩn bị xét xử\n"
+            "1. Trong thời hạn 30 ngày đối với tội phạm ít nghiêm trọng, 45 ngày đối\n"
+            "149 Cụm từ “Tòa án nhân dân cấp huyện” được thay thế bằng cụm từ “Tòa án nhân dân\n"
+            "khu vực” theo quy định tại khoản 62 Điều 1 của Luật số 99/2025/QH15 sửa đổi, bổ sung một số\n"
+            "điều của Bộ luật Tố tụng hình sự, có hiệu lực kể từ ngày 01 tháng 7 năm 2025.\n"
+            "150 Cụm từ “thành phố trực thuộc Trung ương” được thay thế bằng cụm từ “thành phố”\n"
+            "theo quy định tại khoản 68 Điều 1 của Luật số 99/2025/QH15 sửa đổi, bổ sung một số điều của\n"
+            "Bộ luật Tố tụng hình sự, có hiệu lực kể từ ngày 01 tháng 7 năm 2025.\n"
+            "148\n"
+            "với tội phạm nghiêm trọng, 02 tháng đối với tội phạm rất nghiêm trọng."
+        )
+        cleaned = normalize_for_match(dieu_277_with_footnote, strip_pdf_noise=True)
+        clean_quote = normalize_for_match(
+            "Trong thời hạn 30 ngày đối với tội phạm ít nghiêm trọng, 45 ngày đối với tội phạm nghiêm trọng",
+            strip_pdf_noise=True,
+        )
+        self.assertIn(clean_quote, cleaned)
+        self.assertNotIn("luật số 99/2025/qh15", cleaned)
+
+        # Negative test: real statutory clause containing law number & effective date MUST NOT be stripped.
+        real_clause = (
+            "Điều 509. Hiệu lực thi hành\n"
+            "1. Bộ luật này có hiệu lực thi hành kể từ ngày 01 tháng 01 năm 2018.\n"
+            "2. Điều này áp dụng đối với Luật số 101/2015/QH13 và các văn bản quy định tại khoản 6 Điều 206 của Bộ luật này."
+        )
+        cleaned_real = strip_pdf_artifacts(real_clause)
+        self.assertIn("1. Bộ luật này có hiệu lực thi hành kể từ ngày 01 tháng 01 năm 2018.", cleaned_real)
+        self.assertIn("Luật số 101/2015/QH13", cleaned_real)
+        self.assertIn("khoản 6 Điều 206 của Bộ luật này.", cleaned_real)
+
+    def test_dropped_flags_record_raw_note_excerpt_and_law_quote(self):
+        bad_flag = _valid_flag(
+            note_excerpt="thời hạn tạm giữ ban đầu không quá 05 ngày",
+            law_quote="Câu luật không hề có trong Điều 118 BLTTHS",
+        )
+
+        def fake_call(*_args, **_kwargs):
+            return _fake_json_res({"analysis": "Kiểm tra Điều 118.", "flags": [bad_flag]})
+
+        res = asyncio.run(check_note_contradictions(
+            note_text=SAMPLE_NOTE,
+            legal_context=self.legal_ctx,
+            settings=SimpleNamespace(gemini_chat_model="gemini-3.1-flash-lite"),
+            call_fn=fake_call,
+        ))
+        self.assertEqual(res.analysis, "Kiểm tra Điều 118.")
+        self.assertEqual(res.flags, [])
+        self.assertEqual(len(res.dropped_flags), 1)
+        self.assertIn("law_quote_not_in_article", res.dropped_flags[0]["reasons"])
+        self.assertEqual(res.dropped_flags[0]["note_excerpt"], bad_flag["note_excerpt"])
+        self.assertEqual(res.dropped_flags[0]["law_quote"], bad_flag["law_quote"])
 
     def test_empty_flags_does_not_retry(self):
         call_count = 0
@@ -554,6 +617,7 @@ class NoteCheckRoutesTests(unittest.TestCase):
                 cached_tokens=0,
             )
             return _fake_json_res({
+                "analysis": "Điều 118 quy định 03 ngày, ghi chú ghi 05 ngày -> mâu thuẫn.",
                 "flags": [
                     _valid_flag(confidence="high"),
                     _valid_flag(
@@ -562,7 +626,7 @@ class NoteCheckRoutesTests(unittest.TestCase):
                         category="authority_or_subject",
                         confidence="medium",
                     ),
-                ]
+                ],
             })
 
         with self._patch_qdrant(), mock.patch.object(note_check_service, "generate_json_with_usage", side_effect=fake_gemini):
@@ -570,6 +634,8 @@ class NoteCheckRoutesTests(unittest.TestCase):
             r1 = self.client.post(f"/api/notes/{self.note_id}/check")
             self.assertEqual(r1.status_code, 200)
             body1 = r1.json()
+            self.assertNotIn("analysis", body1)
+            self.assertNotIn("analysis", self.db.tables["user_note_checks"][0])
             self.assertEqual(body1["status"], "fresh")
             self.assertFalse(body1["cached"])
             self.assertEqual(body1["prompt_version"], NOTE_CHECK_PROMPT_VERSION)
@@ -679,6 +745,47 @@ class NoteCheckEvalFixtureTests(unittest.TestCase):
                     )
             else:
                 self.assertEqual(note.expected_articles, ())
+
+    def test_chunks_json_dieu_277_and_118_match_clean_quotes_after_pdf_cleanup(self):
+        payloads, catalog = run_note_check_eval.load_corpus_chunks(CHUNKS_PATH)
+        by_pair: dict[tuple[str, str], list[dict]] = {}
+        for p in payloads:
+            by_pair.setdefault((p["source_document"], p["dieu_number"]), []).append(p)
+
+        # BLTTHS Điều 277 has embedded Luật 99/2025/QH15 footnote block mid-sentence in khoản 1.
+        sel_277 = select_note_articles("Điều 277 BLTTHS", catalog)
+        ctx_277 = build_legal_context(sel_277, by_pair[(BLTTHS_DOCUMENT, "277")])
+        flag_277 = _valid_flag(
+            dieu="277",
+            note_excerpt="thời hạn chuẩn bị xét xử đối với tội phạm ít nghiêm trọng là 45 ngày",
+            law_quote="Trong thời hạn 30 ngày đối với tội phạm ít nghiêm trọng, 45 ngày đối với tội phạm nghiêm trọng",
+            brief_reason="Nên đối chiếu lại thời hạn chuẩn bị xét xử tại Điều 277 Bộ luật Tố tụng hình sự.",
+        )
+        note_277 = "Điều 277 BLTTHS: thời hạn chuẩn bị xét xử đối với tội phạm ít nghiêm trọng là 45 ngày."
+        cleaned_277, reasons_277 = validate_check_flag(
+            flag_277,
+            note_text_norm=normalize_for_match(note_277),
+            legal_context=ctx_277,
+        )
+        self.assertEqual(reasons_277, [])
+        self.assertIsNotNone(cleaned_277)
+
+        # BLTTHS Điều 118 has glued footnote "được45" in khoản 2.
+        sel_118 = select_note_articles("Điều 118 BLTTHS", catalog)
+        ctx_118 = build_legal_context(sel_118, by_pair[(BLTTHS_DOCUMENT, "118")])
+        flag_118 = _valid_flag(
+            dieu="118",
+            note_excerpt="do Tòa án phê chuẩn gia hạn",
+            law_quote="Mọi trường hợp gia hạn tạm giữ đều phải được Viện kiểm sát có thẩm quyền phê chuẩn.",
+            category="authority_or_subject",
+        )
+        cleaned_118, reasons_118 = validate_check_flag(
+            flag_118,
+            note_text_norm=normalize_for_match(SAMPLE_NOTE),
+            legal_context=ctx_118,
+        )
+        self.assertEqual(reasons_118, [])
+        self.assertIsNotNone(cleaned_118)
 
     def test_run_note_check_eval_dry_run_succeeds_with_zero_gemini_calls(self):
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -46,6 +46,7 @@ from app.services.note_quiz_service import (
     build_legal_context,
     generate_note_quiz,
     select_note_articles,
+    strip_pdf_artifacts,
 )
 from app.services.notes_catalog import NotesCatalog, build_catalog
 from app.services.trial_config import BLHS_DOCUMENT, BLTTHS_DOCUMENT
@@ -280,8 +281,8 @@ class _DryRunFakeModel:
         match = re.search(r"Soạn đúng (\d+) câu hỏi", user_prompt)
         count = int(match.group(1)) if match else TARGET_QUESTIONS
         articles = re.findall(
-            r"\[(Bộ luật Tố tụng hình sự|Bộ luật Hình sự|BLTTHS|BLHS)\]\s+Điều\s+(\d+[a-z]?)\.\s*([^\n]+)\n([^\n]+)",
-            user_prompt,
+            r"\[(Bộ luật Tố tụng hình sự|Bộ luật Hình sự|BLTTHS|BLHS)\]\s+Điều\s+(\d+[a-z]?)\.\s*([^\n]+)\n+\s*([^\n]+)",
+            strip_pdf_artifacts(user_prompt),
         )
         if not articles:
             return GeminiJsonResult(json.dumps({"questions": []}), "dry-run-fake", 0.001, 0, 0, 0, 0, "STOP")
