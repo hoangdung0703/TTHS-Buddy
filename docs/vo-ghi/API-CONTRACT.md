@@ -18,12 +18,15 @@ Tiêu đề tự động: làm ở frontend, backend không đổi gì về `tit
 | 404 | `http_error` | ghi chú / mục lịch sử không tồn tại **hoặc không phải của người gọi** (không bao giờ 403) |
 | 422 | `validation_error` | body/query sai dạng (thông điệp cố định, không lặp lại nội dung gửi lên) |
 | 422 | `invalid_chapter` | `chapter` không có trong danh mục chương (mục 1) |
-| 422 | `note_too_long` | hỏi AI cả ghi chú dài quá `limits.note_ask_max_chars` (mục 6) |
-| 422 | `note_no_articles` | tạo trắc nghiệm từ ghi chú nhưng ghi chú chưa nêu Điều BLTTHS/BLHS nào có trong corpus (mục 10) |
-| 429 | `rate_limit_exceeded` | 60/phút cho route thường, 10/phút cho `POST /api/notes/ask` và `POST /api/notes/{note_id}/quizzes` |
+| 422 | `note_too_long` | hỏi AI cả ghi chú dài quá `limits.note_ask_max_chars` (mục 6), hoặc kiểm tra mâu thuẫn B7 dài quá 6.000 ký tự (mục 11) |
+| 422 | `note_no_articles` | tạo trắc nghiệm từ ghi chú (mục 10) hoặc kiểm tra mâu thuẫn B7 (mục 11) nhưng ghi chú chưa nêu Điều BLTTHS/BLHS nào có trong corpus |
+| 429 | `rate_limit_exceeded` | 60/phút cho route thường, 10/phút cho `POST /api/notes/ask`, `POST /api/notes/{note_id}/quizzes` và `POST /api/notes/{note_id}/check` |
 | 429 | `note_quiz_daily_limit` / `note_quiz_global_daily_limit` | vượt hạn mức tạo trắc nghiệm từ ghi chú trong ngày (mục 10) |
+| 429 | `note_check_daily_limit` / `note_check_global_daily_limit` | vượt hạn mức kiểm tra mâu thuẫn ghi chú trong ngày (mục 11) |
 | 502 | `note_quiz_generation_failed` | sau tối đa 1 lần sinh lại vẫn còn dưới 3 câu đạt guard (mục 10) |
+| 502 | `note_check_failed` | sau tối đa 1 lần thử lại vẫn không đọc được JSON hợp lệ khi kiểm tra mâu thuẫn (mục 11) |
 | 503 | `note_quiz_unavailable` / `note_quiz_corpus_unavailable` | chưa chạy migration 0017 hoặc Qdrant không đọc được (mục 10) |
+| 503 | `note_check_unavailable` / `note_check_corpus_unavailable` | chưa chạy migration 0019 hoặc Qdrant không đọc được (mục 11) |
 | 503 | `notes_pin_unavailable` | yêu cầu đổi `is_pinned` qua `PATCH /api/notes/{note_id}` khi chưa chạy migration 0018 (mục 5) |
 | 503 / 500 | `data_unavailable` / `data_read_failed` | Supabase lỗi |
 
@@ -45,7 +48,7 @@ Danh mục chương BLTTHS (lấy từ corpus, không viết tay), cờ tính n�
     { "number": "VII", "title": "BIỆN PHÁP NGĂN CHẶN, BIỆN PHÁP CƯỠNG CHẾ",
       "dieu_from": "109", "dieu_to": "130", "dieu_count": 22 }
   ],
-  "features": { "chapters": true, "note_fields": true, "ai_history": true, "note_quiz": false },
+  "features": { "chapters": true, "note_fields": true, "ai_history": true, "note_quiz": false, "note_check": false },
   "limits": { "content_max_chars": 20000, "passage_max_chars": 3000,
               "note_ask_max_chars": 3000, "list_page_max": 100 }
 }
@@ -224,6 +227,7 @@ Ví dụ hỏi cả ghi chú (không cần bôi đen):
 - `backend/migrations/0015_user_notes_v2.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.chapter`, `search_text`, `cited_articles`, hai chỉ mục; bảng `user_note_ai_history` (RLS bật, không policy). Ghi chú lưu trước migration được backend tự bù `search_text` và `cited_articles` ở lần đọc danh sách đầu tiên (không đổi `updated_at`).
 - `backend/migrations/0017_note_quizzes.sql` (người dùng tự chạy trong Supabase SQL Editor): tạo `public.user_note_quizzes` (`ON DELETE CASCADE` theo `user_notes(id)`) và `public.user_note_quiz_usage_log` (không khóa ngoại cascade để xóa ghi chú không reset hạn mức ngày), cả hai bật RLS không policy. Tách biệt hoàn toàn với `quiz_attempts` và `ingestion/question_bank.json`.
 - `backend/migrations/0018_user_notes_pin.sql` (người dùng tự chạy trong Supabase SQL Editor): thêm `user_notes.is_pinned` (`boolean not null default false`), `user_notes.pinned_at` (`timestamptz`) và chỉ mục `user_notes_user_pin_updated_idx` (`user_id, is_pinned desc, pinned_at desc nulls last, updated_at desc`). Giữ nguyên RLS hiện có.
+- `backend/migrations/0019_note_checks.sql` (người dùng tự chạy trong Supabase SQL Editor): tạo `public.user_note_checks` (`ON DELETE CASCADE` theo `user_notes(id)`, unique index theo `(user_id, note_id, content_hash, prompt_version)`) và `public.user_note_check_usage_log` (không khóa ngoại cascade để xóa ghi chú không reset hạn mức ngày), cả hai bật RLS không policy.
 
 ## 10. Trắc nghiệm ôn tập từ ghi chú (B8-1)
 
@@ -331,3 +335,52 @@ Chấm điểm phía server và lưu `last_score`, `last_total`, `last_answers`,
 
 ### `DELETE /api/notes/{note_id}/quizzes/{quiz_id}`
 `204 No Content`. `404` nếu không tồn tại hoặc không thuộc người gọi. Xóa bộ đề không hoàn lại hạn mức ngày trong `user_note_quiz_usage_log`.
+
+## 11. Phát hiện ghi chú mâu thuẫn với luật (B7)
+
+Bật theo cờ môi trường `NOTE_CHECK_ENABLED=true` (mặc định `false`), tùy chọn giới hạn thử nghiệm qua `NOTE_CHECK_ALLOWED_EMAILS`, và hạn mức `NOTE_CHECK_DAILY_USER_LIMIT` (mặc định `30`/người/ngày giờ Việt Nam) + `NOTE_CHECK_GLOBAL_DAILY_LIMIT` (mặc định `300`/ngày).
+
+- `GET /api/notes/config` trả `features.note_check: true` chỉ khi cờ đang bật cho người gọi **và** migration `0019` đã có sẵn bảng.
+- Khi cờ tắt hoặc email không nằm trong `NOTE_CHECK_ALLOWED_EMAILS`: mọi route dưới đây trả `404` (`{"detail": "Not Found"}`).
+- Khi chưa áp migration `0019`: mọi endpoint Vở ghi hiện có chạy bình thường 100%; hai route dưới đây trả `503` (`note_check_unavailable`).
+
+### `GET /api/notes/{note_id}/check`
+Đọc trạng thái cache kiểm tra mâu thuẫn mới nhất của ghi chú (0 lời gọi LLM, không trừ hạn mức ngày). `404` nếu ghi chú không thuộc người gọi.
+
+- Bản ghi mới nhất trong `user_note_checks` khớp `content_hash` (SHA-256 của tiêu đề + nội dung hiện tại) và `prompt_version` (`b7-v1`) → `status: "fresh"`, trả kèm `flags` (chỉ các cờ `confidence: "high"` đã qua guard).
+- Đã từng kiểm nhưng nội dung hoặc `prompt_version` đã đổi → `status: "stale"`, `flags: []`.
+- Chưa từng kiểm → `status: "none"`, `checked_at: null`, `flags: []`.
+
+```json
+{
+  "status": "fresh",
+  "cached": null,
+  "note_id": "6f1c…",
+  "content_hash": "9f86d081…",
+  "prompt_version": "b7-v1",
+  "checked_at": "2026-12-23T03:00:00Z",
+  "cited_articles": [
+    { "document": "BLTTHS", "law_version": "…", "dieu_number": "118",
+      "dieu_title": "Thời hạn tạm giữ", "chapter": "VII" }
+  ],
+  "flags": [
+    {
+      "source_document": "BLTTHS",
+      "dieu_number": "118",
+      "note_excerpt": "thời hạn tạm giữ ban đầu không quá 05 ngày",
+      "law_quote": "Thời hạn tạm giữ không quá 03 ngày kể từ khi Cơ quan điều tra",
+      "category": "number_or_deadline",
+      "confidence": "high",
+      "brief_reason": "Nên đối chiếu lại thời hạn tạm giữ ban đầu tại Điều 118 BLTTHS (không quá 03 ngày)."
+    }
+  ]
+}
+```
+
+### `POST /api/notes/{note_id}/check`
+Chạy kiểm tra mâu thuẫn khi người dùng bấm nút. Tần suất `10/phút`.
+
+- Kiểm tra đầu vào trước khi gọi LLM: tiêu đề + nội dung > `6.000` ký tự → `422 note_too_long`; không nhắc Điều BLTTHS/BLHS hợp lệ nào → `422 note_no_articles` (0 LLM).
+- **Hit cache** theo `(user_id, note_id, content_hash, prompt_version)`: trả `200 OK` với `status: "fresh"`, `cached: true` (0 lời gọi LLM, **không trừ hạn mức ngày**, không ghi `llm_usage_events`).
+- **Miss cache**: kiểm tra hạn mức ngày trong `user_note_check_usage_log` (fail-closed: `503 note_check_unavailable` nếu bảng lỗi, `429 note_check_daily_limit` / `note_check_global_daily_limit` nếu vượt trần). Nạp tối đa 8 Điều (ưu tiên theo tần suất, trần ngữ cảnh 12.000 ký tự, 0 embedding/HyDE/re-rank), che Điều ngoài corpus trong ghi chú, gọi 1 lượt Gemini JSON (`thinking_level="low"`, `temperature=0.0`; thử lại tối đa 1 lần chỉ khi lỗi parse JSON), lọc fail-closed từng cờ (khớp `note_excerpt`, khớp `law_quote` sau lọc rác PDF, Rule 9 trên `brief_reason`, khử trùng lặp, chỉ lưu và trả `confidence == "high"`), upsert `user_note_checks`, ghi usage log, và trả `status: "fresh"`, `cached: false`.
+- Token mọi lần gọi thật được ghi vào telemetry (`source="notes"`, `path="notes_check"`) và `llm_usage_events`.

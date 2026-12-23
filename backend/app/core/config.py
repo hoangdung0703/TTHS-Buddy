@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     note_quiz_allowed_emails: str = Field(default="", alias="NOTE_QUIZ_ALLOWED_EMAILS")
     note_quiz_daily_user_limit: int = Field(default=5, ge=0, alias="NOTE_QUIZ_DAILY_USER_LIMIT")
     note_quiz_global_daily_limit: int = Field(default=100, ge=0, alias="NOTE_QUIZ_GLOBAL_DAILY_LIMIT")
+    # B7: Contradiction check flags for study notes. OFF by default (404 on every note-check route
+    # until explicitly enabled); allowlist and daily quotas mirror B8-1.
+    note_check_enabled: bool = Field(default=False, alias="NOTE_CHECK_ENABLED")
+    note_check_allowed_emails: str = Field(default="", alias="NOTE_CHECK_ALLOWED_EMAILS")
+    note_check_daily_user_limit: int = Field(default=30, ge=0, alias="NOTE_CHECK_DAILY_USER_LIMIT")
+    note_check_global_daily_limit: int = Field(default=300, ge=0, alias="NOTE_CHECK_GLOBAL_DAILY_LIMIT")
 
     @property
     def cors_allowed_origins_list(self) -> list[str]:

@@ -28,6 +28,7 @@ from app.models.chat import ChatStreamErrorEvent, ChatStreamStatusEvent
 from app.models.errors import ErrorResponse
 from app.models.notes import (
     NOTE_ASK_MAX_CHARS,
+    NOTE_CHECK_MAX_CHARS,
     NOTE_CONTENT_MAX_CHARS,
     PASSAGE_MAX_CHARS,
     NoteAiHistoryItem,
@@ -35,6 +36,8 @@ from app.models.notes import (
     NoteAnalyzeRequest,
     NoteAnalyzeResponse,
     NoteChapterOut,
+    NoteCheckFlagOut,
+    NoteCheckResponse,
     NoteListResponse,
     NoteOut,
     NotePatchRequest,
@@ -54,6 +57,24 @@ from app.models.notes import (
 )
 from app.services.chat_log_service import SOURCE_NOTES, get_recent_turns, log_chat_query
 from app.services.llm_usage_service import record_usage_event
+from app.services.note_check_repository import (
+    CHECKS_TABLE,
+    USAGE_LOG_TABLE as CHECK_USAGE_LOG_TABLE,
+    NoteCheckSchemaUnavailable,
+    count_global_usage_since as count_check_global_usage_since,
+    count_user_usage_since as count_check_user_usage_since,
+    get_cached_check,
+    get_latest_check_for_note,
+    log_check_executed,
+    upsert_note_check,
+)
+from app.services.note_check_service import (
+    MAX_ARTICLES_PER_CHECK,
+    NOTE_CHECK_PROMPT_VERSION,
+    NoteCheckGenerationFailed,
+    check_note_contradictions,
+    compute_note_content_hash,
+)
 from app.services.note_quiz_repository import (
     QUIZZES_TABLE,
     USAGE_LOG_TABLE,
@@ -118,7 +139,10 @@ QUIZ_LIST_MAX = 50
 VIETNAM_TZ = timezone(timedelta(hours=7))
 DEFAULT_NOTE_QUIZ_DAILY_USER_LIMIT = 5
 DEFAULT_NOTE_QUIZ_GLOBAL_DAILY_LIMIT = 100
+DEFAULT_NOTE_CHECK_DAILY_USER_LIMIT = 30
+DEFAULT_NOTE_CHECK_GLOBAL_DAILY_LIMIT = 300
 NOTE_QUIZ_UNAVAILABLE_TEXT = "Tính năng tạo trắc nghiệm từ ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
+NOTE_CHECK_UNAVAILABLE_TEXT = "Tính năng kiểm tra đối chiếu ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
 NOTES_PIN_UNAVAILABLE_TEXT = "Tính năng ghim ghi chú tạm thời chưa sẵn sàng. Bạn vui lòng thử lại sau."
 
 
@@ -143,6 +167,25 @@ def _is_note_quiz_enabled_for_user(user: AuthUser, settings: Settings) -> bool:
 
 def _require_note_quiz_enabled(user: AuthUser, settings: Settings) -> None:
     if not _is_note_quiz_enabled_for_user(user, settings):
+        raise StarletteHTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+
+def _note_check_allowed_emails(settings: Settings) -> frozenset[str]:
+    raw = getattr(settings, "note_check_allowed_emails", "") or ""
+    return frozenset(e.strip().casefold() for e in raw.split(",") if e.strip())
+
+
+def _is_note_check_enabled_for_user(user: AuthUser, settings: Settings) -> bool:
+    if not getattr(settings, "note_check_enabled", False):
+        return False
+    allowed = _note_check_allowed_emails(settings)
+    if not allowed:
+        return True
+    return (user.email or "").strip().casefold() in allowed
+
+
+def _require_note_check_enabled(user: AuthUser, settings: Settings) -> None:
+    if not _is_note_check_enabled_for_user(user, settings):
         raise StarletteHTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
 
@@ -212,20 +255,29 @@ async def get_notes_config(
             return False
 
     note_quiz_flag = _is_note_quiz_enabled_for_user(current_user, settings)
+    note_check_flag = _is_note_check_enabled_for_user(current_user, settings)
+    probes: list[tuple[str, str, str]] = [
+        ("note_fields", NOTES_TABLE, "chapter, search_text, cited_articles"),
+        ("ai_history", HISTORY_TABLE, "id"),
+    ]
     if note_quiz_flag:
-        note_fields, ai_history, quiz_table_ok, quiz_usage_ok = await asyncio.gather(
-            asyncio.to_thread(probe, NOTES_TABLE, "chapter, search_text, cited_articles"),
-            asyncio.to_thread(probe, HISTORY_TABLE, "id"),
-            asyncio.to_thread(probe, QUIZZES_TABLE, "id"),
-            asyncio.to_thread(probe, USAGE_LOG_TABLE, "id"),
-        )
-        note_quiz_ready = bool(quiz_table_ok and quiz_usage_ok)
-    else:
-        note_fields, ai_history = await asyncio.gather(
-            asyncio.to_thread(probe, NOTES_TABLE, "chapter, search_text, cited_articles"),
-            asyncio.to_thread(probe, HISTORY_TABLE, "id"),
-        )
-        note_quiz_ready = False
+        probes.extend([
+            ("quiz_table", QUIZZES_TABLE, "id"),
+            ("quiz_usage", USAGE_LOG_TABLE, "id"),
+        ])
+    if note_check_flag:
+        probes.extend([
+            ("check_table", CHECKS_TABLE, "id"),
+            ("check_usage", CHECK_USAGE_LOG_TABLE, "id"),
+        ])
+    probe_results = await asyncio.gather(
+        *(asyncio.to_thread(probe, table, columns) for _, table, columns in probes)
+    )
+    probed = {name: ok for (name, _, _), ok in zip(probes, probe_results)}
+    note_fields = bool(probed["note_fields"])
+    ai_history = bool(probed["ai_history"])
+    note_quiz_ready = bool(note_quiz_flag and probed.get("quiz_table") and probed.get("quiz_usage"))
+    note_check_ready = bool(note_check_flag and probed.get("check_table") and probed.get("check_usage"))
     return NotesConfigResponse(
         chapters=[NoteChapterOut(**vars(c)) for c in (catalog.chapters if catalog else [])],
         features=NotesFeatures(
@@ -233,6 +285,7 @@ async def get_notes_config(
             note_fields=note_fields,
             ai_history=ai_history,
             note_quiz=note_quiz_ready,
+            note_check=note_check_ready,
         ),
         limits=NotesLimits(content_max_chars=NOTE_CONTENT_MAX_CHARS, passage_max_chars=PASSAGE_MAX_CHARS,
                            note_ask_max_chars=NOTE_ASK_MAX_CHARS, list_page_max=LIST_PAGE_MAX),
@@ -676,6 +729,239 @@ async def delete_note_quiz_route(
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _check_flags_out(raw_flags: list[dict[str, Any]] | None) -> list[NoteCheckFlagOut]:
+    return [NoteCheckFlagOut(**f) for f in (raw_flags or [])]
+
+
+@router.get("/{note_id}/check", response_model=NoteCheckResponse)
+@limiter.limit(DEFAULT_RATE_LIMIT)
+async def get_note_check_route(
+    note_id: uuid.UUID,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteCheckResponse | JSONResponse:
+    """B7: Returns cached contradiction check status (fresh/stale/none) without calling the LLM."""
+    _require_note_check_enabled(current_user, settings)
+    supabase_client = request.app.state.supabase_client
+    user_id = current_user.user_id
+
+    note_row = await asyncio.to_thread(get_note, supabase_client, user_id, note_id)
+    if note_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+
+    combined = note_text(note_row.get("title"), note_row.get("content") or "")
+    current_hash = compute_note_content_hash(combined)
+    try:
+        latest = await asyncio.to_thread(
+            get_latest_check_for_note,
+            supabase_client,
+            user_id=user_id,
+            note_id=note_id,
+        )
+    except NoteCheckSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_check_unavailable", NOTE_CHECK_UNAVAILABLE_TEXT)
+
+    if latest is None:
+        return NoteCheckResponse(
+            status="none",
+            note_id=str(note_id),
+            content_hash=current_hash,
+            prompt_version=NOTE_CHECK_PROMPT_VERSION,
+            checked_at=None,
+            cited_articles=note_row.get("cited_articles") or [],
+            flags=[],
+        )
+
+    if (
+        latest.get("content_hash") == current_hash
+        and latest.get("prompt_version") == NOTE_CHECK_PROMPT_VERSION
+    ):
+        return NoteCheckResponse(
+            status="fresh",
+            note_id=str(note_id),
+            content_hash=current_hash,
+            prompt_version=NOTE_CHECK_PROMPT_VERSION,
+            checked_at=str(latest.get("checked_at")) if latest.get("checked_at") else None,
+            cited_articles=latest.get("cited_articles") or [],
+            flags=_check_flags_out(latest.get("flags")),
+        )
+
+    return NoteCheckResponse(
+        status="stale",
+        note_id=str(note_id),
+        content_hash=current_hash,
+        prompt_version=NOTE_CHECK_PROMPT_VERSION,
+        checked_at=str(latest.get("checked_at")) if latest.get("checked_at") else None,
+        cited_articles=note_row.get("cited_articles") or [],
+        flags=[],
+    )
+
+
+@router.post("/{note_id}/check", response_model=NoteCheckResponse)
+@limiter.limit(LLM_ROUTE_RATE_LIMIT)
+async def run_note_check_route(
+    note_id: uuid.UUID,
+    request: Request,
+    current_user: AuthUser = Depends(require_supabase_user),
+    settings: Settings = Depends(get_settings),
+) -> NoteCheckResponse | JSONResponse:
+    """B7: Checks the saved note against its cited BLTTHS/BLHS articles (content-hash cached)."""
+    _require_note_check_enabled(current_user, settings)
+    supabase_client = request.app.state.supabase_client
+    qdrant_client = request.app.state.qdrant_client
+    user_id = current_user.user_id
+
+    note_row = await asyncio.to_thread(get_note, supabase_client, user_id, note_id)
+    if note_row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+
+    combined = note_text(note_row.get("title"), note_row.get("content") or "")
+    if len(combined) > NOTE_CHECK_MAX_CHARS:
+        return _error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "note_too_long",
+            f"Ghi chú dài quá {NOTE_CHECK_MAX_CHARS:,} ký tự. Hãy rút gọn hoặc tách nhỏ ghi chú rồi thử lại.",
+        )
+
+    catalog = await get_catalog_async(qdrant_client, settings.qdrant_collection)
+    if catalog is None:
+        return _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "note_check_corpus_unavailable",
+            "Không đọc được văn bản điều luật lúc này. Bạn vui lòng thử lại sau.",
+        )
+
+    selected = select_note_articles(combined, catalog, max_articles=MAX_ARTICLES_PER_CHECK)
+    if not selected:
+        return _error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "note_no_articles",
+            "Ghi chú chưa nhắc tới Điều luật BLTTHS hoặc BLHS nào có trong hệ thống. "
+            "Hãy nêu ít nhất 1 Điều luật rồi thử lại.",
+        )
+
+    current_hash = compute_note_content_hash(combined)
+    try:
+        cached = await asyncio.to_thread(
+            get_cached_check,
+            supabase_client,
+            user_id=user_id,
+            note_id=note_id,
+            content_hash=current_hash,
+            prompt_version=NOTE_CHECK_PROMPT_VERSION,
+        )
+    except NoteCheckSchemaUnavailable:
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_check_unavailable", NOTE_CHECK_UNAVAILABLE_TEXT)
+
+    if cached is not None:
+        return NoteCheckResponse(
+            status="fresh",
+            cached=True,
+            note_id=str(note_id),
+            content_hash=current_hash,
+            prompt_version=NOTE_CHECK_PROMPT_VERSION,
+            checked_at=str(cached.get("checked_at")) if cached.get("checked_at") else None,
+            cited_articles=cached.get("cited_articles") or [],
+            flags=_check_flags_out(cached.get("flags")),
+        )
+
+    # Cache miss: fail-closed daily quota check before calling Gemini.
+    today_utc = _today_start_utc()
+    try:
+        user_used = await asyncio.to_thread(count_check_user_usage_since, supabase_client, user_id, today_utc)
+        global_used = await asyncio.to_thread(count_check_global_usage_since, supabase_client, today_utc)
+    except (NoteCheckSchemaUnavailable, DataUnavailable):
+        logger.warning("Note check usage log unreadable (is migration 0019 run?); check refused")
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_check_unavailable", NOTE_CHECK_UNAVAILABLE_TEXT)
+
+    user_limit = getattr(settings, "note_check_daily_user_limit", DEFAULT_NOTE_CHECK_DAILY_USER_LIMIT)
+    global_limit = getattr(settings, "note_check_global_daily_limit", DEFAULT_NOTE_CHECK_GLOBAL_DAILY_LIMIT)
+    if user_used >= user_limit:
+        return _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "note_check_daily_limit",
+            f"Mỗi ngày chỉ kiểm tra đối chiếu tối đa {user_limit} lần.",
+        )
+    if global_used >= global_limit:
+        logger.warning("Note check global daily limit reached")
+        return _error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "note_check_global_daily_limit",
+            "Hôm nay hệ thống đã dùng hết lượt kiểm tra đối chiếu cho phép. Bạn vui lòng quay lại vào ngày mai.",
+        )
+
+    start_request(user_id, source=SOURCE_NOTES, passage_chars=len(combined))
+    set_path("notes_check")
+    outcome, failure = "ok", None
+    try:
+        with stage("legal_pack"):
+            legal_context = await load_legal_context_from_qdrant(selected, settings, qdrant_client)
+        if not legal_context.articles:
+            outcome = "error"
+            return _error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "note_check_corpus_unavailable",
+                "Không tải được toàn văn các Điều luật trong ghi chú. Bạn vui lòng thử lại sau.",
+            )
+
+        with stage("contradiction_check"):
+            checked = await check_note_contradictions(
+                note_text=combined,
+                legal_context=legal_context,
+                settings=settings,
+            )
+
+        def _persist() -> dict[str, Any]:
+            saved_row = upsert_note_check(
+                supabase_client,
+                user_id=user_id,
+                note_id=note_id,
+                content_hash=current_hash,
+                prompt_version=checked.prompt_version,
+                cited_articles=checked.cited_articles,
+                flags=checked.flags,
+            )
+            log_check_executed(supabase_client, user_id)
+            return saved_row
+
+        stored_row = await asyncio.to_thread(_persist)
+        return NoteCheckResponse(
+            status="fresh",
+            cached=False,
+            note_id=str(note_id),
+            content_hash=current_hash,
+            prompt_version=checked.prompt_version,
+            checked_at=str(stored_row.get("checked_at")) if stored_row.get("checked_at") else None,
+            cited_articles=stored_row.get("cited_articles") or checked.cited_articles,
+            flags=_check_flags_out(stored_row.get("flags")),
+        )
+    except NoteCheckGenerationFailed as error:
+        outcome, failure = "error", error
+        return _error(
+            status.HTTP_502_BAD_GATEWAY,
+            "note_check_failed",
+            "Chưa đối chiếu được ghi chú với văn bản luật lúc này. Bạn vui lòng thử lại.",
+        )
+    except NoteCheckSchemaUnavailable as error:
+        outcome, failure = "error", error
+        return _error(status.HTTP_503_SERVICE_UNAVAILABLE, "note_check_unavailable", NOTE_CHECK_UNAVAILABLE_TEXT)
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except Exception as error:  # noqa: BLE001
+        log_exception_without_message(logger, "Note contradiction check failed")
+        outcome, failure = "error", error
+        return _error(
+            status.HTTP_502_BAD_GATEWAY,
+            "note_check_failed",
+            "Đã có lỗi xảy ra khi đối chiếu ghi chú. Bạn vui lòng thử lại.",
+        )
+    finally:
+        record_usage_event(supabase_client, current_telemetry(), outcome)
+        finish_request(outcome, failure)
 
 
 @router.post("/ask")

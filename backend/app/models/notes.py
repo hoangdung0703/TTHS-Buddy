@@ -88,6 +88,7 @@ class NotesFeatures(BaseModel):
     note_fields: bool            # migration 0015 columns exist (chapter, search, cited_articles)
     ai_history: bool             # migration 0015 history table exists
     note_quiz: bool = False      # B8-1: feature flag enabled for this user and migration 0017 ready
+    note_check: bool = False     # B7: feature flag enabled for this user and migration 0019 ready
 
 
 class NotesLimits(BaseModel):
@@ -228,3 +229,37 @@ class NoteQuizSubmitResponse(BaseModel):
     total: int
     results: list[NoteQuizResultOut]
     saved: bool = True
+
+
+# --- B7: Contradiction check flags for a student's study note -----------------------------------
+
+NOTE_CHECK_MAX_CHARS = 6000
+NoteCheckStatus = Literal["fresh", "stale", "none"]
+NoteCheckCategory = Literal[
+    "number_or_deadline",
+    "authority_or_subject",
+    "condition_or_effect",
+    "calculation_error",
+    "wrong_article",
+]
+
+
+class NoteCheckFlagOut(BaseModel):
+    source_document: Literal["BLTTHS", "BLHS"]
+    dieu_number: str
+    note_excerpt: str
+    law_quote: str
+    category: NoteCheckCategory
+    confidence: Literal["high", "medium"]
+    brief_reason: str
+
+
+class NoteCheckResponse(BaseModel):
+    status: NoteCheckStatus
+    cached: bool | None = None
+    note_id: str
+    content_hash: str
+    prompt_version: str
+    checked_at: str | None = None
+    cited_articles: list[CitedArticle] = Field(default_factory=list)
+    flags: list[NoteCheckFlagOut] = Field(default_factory=list)
