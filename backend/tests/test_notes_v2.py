@@ -483,7 +483,7 @@ class NotesRoutesTest(RouteCase):
         self.assertEqual([c["number"] for c in config["chapters"]], ["II", "VII", "X"])
         self.assertEqual(config["chapters"][1], {"number": "VII", "title": CH_VII, "dieu_from": "109",
                                                  "dieu_to": "118", "dieu_count": 3})
-        self.assertEqual(config["features"], {"chapters": True, "note_fields": True, "ai_history": True, "note_quiz": False})
+        self.assertEqual(config["features"], {"chapters": True, "note_fields": True, "ai_history": True, "note_quiz": False, "note_check": False})
         self.assertEqual(config["limits"]["note_ask_max_chars"], 3000)
         analyzed = self.client.post("/api/notes/analyze", json={"content": "Điều 117 và Điều 118, Điều 13"}).json()
         self.assertEqual(analyzed["suggested_chapter"], "VII")
@@ -639,7 +639,7 @@ class BeforeMigrationTest(RouteCase):
                          200)
         self.assertEqual(self.client.get(f"/api/notes/{note['id']}").status_code, 200)
         config = self.client.get("/api/notes/config").json()
-        self.assertEqual(config["features"], {"chapters": True, "note_fields": False, "ai_history": False, "note_quiz": False})
+        self.assertEqual(config["features"], {"chapters": True, "note_fields": False, "ai_history": False, "note_quiz": False, "note_check": False})
         self.assertEqual(self.client.get(f"/api/notes/{note['id']}/ai-history").json(),
                          {"items": [], "available": False})
         response = self.ask(FakeModel("Đoạn bạn chọn khớp với Điều 13 BLTTHS."),
