@@ -130,7 +130,7 @@ Cả 4 số đều có trong văn bản `academic_reference` đã truy xuất.
 
 Vì prompt hệ thống không phụ thuộc đường gửi (cùng `build_system_prompt`), tỷ lệ vi phạm của chữ sinh ra là như nhau ở hai đường. Số trên cũng là số sẽ lọt nếu các câu này đi đường gửi dần.
 
-Đầu ra thô (ngoài repo, không commit): `/private/tmp/claude-501/-Users-macbook-Desktop-TTHS-Buddy/04ce4749-775c-4469-8ebd-8b25517edf75/scratchpad/rule9/` (`run1.jsonl`, `run1_review.txt`, script `offline_run.py`, `analyse.py`, `prod_count.py`, `prod_viol.py`).
+Đầu ra thô (ngoài repo, không commit): `<thu-muc-tam-ngoai-repo>/rule9/` (`run1.jsonl`, `run1_review.txt`, script `offline_run.py`, `analyse.py`, `prod_count.py`, `prod_viol.py`).
 
 ## 3. Các lỗ cần bịt, theo mức nghiêm trọng thực tế
 
@@ -294,7 +294,7 @@ Phân loại tay các phát hiện ở lượt sinh đầu (đối chiếu `chun
 
 Tổng: (i) 1, (ii) 0, (iii) 0, (iv) 1 (đã sửa nguyên nhân). Phát hiện mềm: 2 `ambiguous_law` (s3, x3: dẫn đúng, chỉ log), 1 `other_law_ungrounded` do cụm "điều luật" (đã sửa). Mẫu 14 câu là nhỏ: chỉ cho thấy hướng, không phải tỷ lệ.
 
-Đầu ra thô (ngoài repo, không commit): `/private/tmp/claude-501/-Users-macbook-Desktop-TTHS-Buddy/04ce4749-775c-4469-8ebd-8b25517edf75/scratchpad/rule9/` (`eval_run.jsonl`, `eval_review.txt`, `dry2.jsonl`).
+Đầu ra thô (ngoài repo, không commit): `<thu-muc-tam-ngoai-repo>/rule9/` (`eval_run.jsonl`, `eval_review.txt`, `dry2.jsonl`).
 
 ### 6.4 Mốc production trước deploy (chỉ đếm, `chat_query_logs`, đến 2026-12-01)
 
